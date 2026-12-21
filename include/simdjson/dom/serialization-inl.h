@@ -120,12 +120,12 @@ simdjson_inline void base_formatter<formatter>::number(double x) {
 
   // Must be to_chars_buffer_size (40): only ~24 chars are emitted, but
   // to_chars over-writes with fixed-size 16/17-byte copies for inlining.
-  simdjson_indeterminate char number_buffer[simdjson::internal::to_chars_buffer_size];
+  char *number_buffer = buffer.reserve(simdjson::internal::to_chars_buffer_size);
   // Currently, passing the nullptr to the second argument is
   // safe because our implementation does not check the second
   // argument.
   char *newp = simdjson::internal::to_chars(number_buffer, nullptr, x);
-  chars(number_buffer, newp);
+  buffer.set_end(newp);
 }
 
 template <class formatter>
@@ -192,10 +192,18 @@ base_formatter<formatter>::key(std::string_view unescaped) {
 template <class formatter>
 simdjson_inline void
 base_formatter<formatter>::string(std::string_view unescaped) {
-  one_char('\"');
   // Each input byte becomes at most 6 output bytes. Escaping the string in
   // pieces bounds the room reserved ahead of a long string.
   constexpr size_t piece = 4096;
+  if (unescaped.size() <= piece) {
+    char *out = buffer.reserve(6 * unescaped.size() + 2);
+    *out++ = '\"';
+    out += escape_best::write_string_escaped(unescaped, out);
+    *out++ = '\"';
+    buffer.set_end(out);
+    return;
+  }
+  one_char('\"');
   for (size_t i = 0; i < unescaped.size(); i += piece) {
     const std::string_view part = unescaped.substr(i, piece);
     char *out = buffer.reserve(6 * part.size());

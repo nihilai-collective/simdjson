@@ -501,6 +501,47 @@ namespace visit_tests {
     ASSERT_EQUAL(again.rec.out, events);
     TEST_SUCCEED();
   }
+
+  // Throws after the escaped string has been copied into the string buffer.
+  struct throw_on_long_string : recording_visitor {
+    error_code on_string(std::string_view value) {
+      if (value.size() > 16) { throw std::runtime_error("visitor failure"); }
+      return recording_visitor::on_string(value);
+    }
+  };
+
+  // A throw must not keep the string-buffer cursor. Later visits and the next
+  // field reuse the same buffer space.
+  bool throwing_value_visit_keeps_string_buffer() {
+    TEST_START();
+    const size_t n = 4096;
+    std::string text = "{\"a\":\"";
+    text.append(2 * n, '\\'); // n JSON escapes, each one backslash
+    text.append("\",\"b\":\"z\\n\"}");
+    padded_string json(text);
+    ondemand::parser parser;
+    ondemand::document doc;
+    ASSERT_SUCCESS(parser.iterate(json).get(doc));
+    ondemand::value value;
+    ASSERT_SUCCESS(doc["a"].get(value));
+    throw_on_long_string visitor;
+    for (int i = 0; i < 6; i++) {
+      bool thrown = false;
+      try {
+        if (value.visit(visitor)) { return false; }
+      } catch (const std::runtime_error &) {
+        thrown = true;
+      }
+      ASSERT_TRUE(thrown);
+    }
+    std::string_view a;
+    ASSERT_SUCCESS(value.get(a));
+    ASSERT_EQUAL(a, std::string(n, '\\'));
+    std::string_view b;
+    ASSERT_SUCCESS(doc["b"].get(b));
+    ASSERT_EQUAL(b, "z\n");
+    TEST_SUCCEED();
+  }
 #endif
 
   bool result_forwarding() {
@@ -1074,6 +1115,49 @@ namespace visit_tests {
     TEST_SUCCEED();
   }
 
+#ifdef SIMDJSON_EXPERIMENTAL_ALLOW_INCOMPLETE_JSON
+  // The last value of an incomplete document is read within the input, whatever the padding.
+  bool value_visit_scalar_cut_by_end() {
+    TEST_START();
+    struct example { const char *text; const char *complete; error_code error; };
+    const example examples[] = {
+      {R"({"a":"abcd)", nullptr, STRING_ERROR},
+      {R"({"a":"ab\)", nullptr, STRING_ERROR},
+      {R"({"a":"ab\")", nullptr, STRING_ERROR},
+      {R"({"a":"abcd")", R"({"a":"abcd"})", SUCCESS},
+      {R"({"a":12)", R"({"a":12})", SUCCESS},
+      {R"({"a":-1.5)", R"({"a":-1.5})", SUCCESS},
+      {R"({"a":true)", R"({"a":true})", SUCCESS},
+      {R"({"a":tru)", nullptr, T_ATOM_ERROR},
+      {R"({"a":nul)", nullptr, N_ATOM_ERROR},
+    };
+    ondemand::parser parser;
+    for (char pad : {'\0', ' ', '3', 'e', 'l', '"', 'a'}) {
+      for (const example &e : examples) {
+        std::cout << "  " << e.text << " padded with '" << pad << "'" << std::endl;
+        std::string buf(e.text);
+        const size_t len = buf.size();
+        buf.append(SIMDJSON_PADDING, pad);
+        buf[buf.size() - 1] = ' ';
+        ondemand::document doc;
+        ASSERT_SUCCESS(parser.iterate_allow_incomplete_json(padded_string_view(buf.data(), len, buf.size())).get(doc));
+        recording_visitor visitor;
+        ASSERT_ERROR(doc["a"].visit(visitor), e.error);
+        if (e.complete) {
+          padded_string json{std::string(e.complete)};
+          ondemand::parser complete_parser;
+          ondemand::document complete_doc;
+          ASSERT_SUCCESS(complete_parser.iterate(json).get(complete_doc));
+          recording_visitor expected;
+          ASSERT_SUCCESS(complete_doc["a"].visit(expected));
+          ASSERT_EQUAL(visitor.rec.out, expected.rec.out);
+        }
+      }
+    }
+    TEST_SUCCEED();
+  }
+#endif
+
   bool run() {
     return valid_documents() &&
            example_files() &&
@@ -1087,6 +1171,7 @@ namespace visit_tests {
            readable_root_scalar_after_visit() &&
 #if SIMDJSON_EXCEPTIONS
            throwing_visitor_propagates() &&
+           throwing_value_visit_keeps_string_buffer() &&
 #endif
            result_forwarding() &&
            garbage_padding() &&
@@ -1110,6 +1195,9 @@ namespace visit_tests {
            value_visit_errors() &&
            value_visit_string_buffer() &&
            value_visit_depth() &&
+#ifdef SIMDJSON_EXPERIMENTAL_ALLOW_INCOMPLETE_JSON
+           value_visit_scalar_cut_by_end() &&
+#endif
            true;
   }
 

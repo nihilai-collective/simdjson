@@ -57,6 +57,9 @@ simdjson_inline json_iterator::json_iterator(const uint8_t *buf, ondemand::parse
 
 {
   logger::log_headers();
+#if SIMDJSON_DEVELOPMENT_CHECKS
+  parser->start_string_pass();
+#endif
 #if SIMDJSON_CHECK_EOF
   assert_more_tokens();
 #endif
@@ -74,6 +77,9 @@ simdjson_inline json_iterator::json_iterator(const uint8_t *buf, ondemand::parse
 
 {
   logger::log_headers();
+#if SIMDJSON_DEVELOPMENT_CHECKS
+  parser->start_string_pass();
+#endif
 #if SIMDJSON_CHECK_EOF
   assert_more_tokens();
 #endif
@@ -82,20 +88,25 @@ simdjson_inline json_iterator::json_iterator(const uint8_t *buf, ondemand::parse
 
 simdjson_inline error_code json_iterator::rewind() noexcept {
   // abandon() let go of the parser: the iterator cannot be walked again.
-  if (!is_alive()) { return error ? error : UNINITIALIZED; }
+  if (!is_alive()) { return dead_error(); }
   token.set_position( root_position() );
   logger::log_headers(); // We start again
   _string_buf_loc = parser->string_buf.get();
+#if SIMDJSON_DEVELOPMENT_CHECKS
+  parser->start_string_pass();
+#endif
   _depth = 1;
   return SUCCESS;
 }
 
-inline bool json_iterator::balanced() const noexcept {
-  token_iterator ti(token);
+simdjson_inline bool json_iterator::balanced() const noexcept {
+  return balanced(token.buf, root_position(), last_position());
+}
+
+simdjson_never_inline bool json_iterator::balanced(const uint8_t *json, token_position first, token_position last) noexcept {
   int32_t count{0};
-  ti.set_position( root_position() );
-  while(ti.peek() <= peek_last()) {
-    switch (*ti.return_current_and_advance())
+  for (token_position pos = first; pos <= last; pos++) {
+    switch (json[*pos])
     {
     case '[': case '{':
       count++;
@@ -873,6 +884,10 @@ simdjson_inline bool json_iterator::is_alive() const noexcept {
   return parser;
 }
 
+simdjson_inline error_code json_iterator::dead_error() const noexcept {
+  return error ? error : UNINITIALIZED;
+}
+
 simdjson_inline void json_iterator::abandon() noexcept {
   parser = nullptr;
   _depth = 0;
@@ -1068,6 +1083,16 @@ simdjson_inline token_position json_iterator::start_position(depth_t depth) cons
 simdjson_inline void json_iterator::set_start_position(depth_t depth, token_position position) noexcept {
   SIMDJSON_ASSUME(size_t(depth) < parser->max_depth());
   if(size_t(depth) < parser->max_depth()) { parser->start_positions[depth] = position; }
+}
+
+simdjson_inline bool json_iterator::is_string_read(token_position position) const noexcept {
+  const size_t index = size_t(position - parser->implementation->structural_indexes.get());
+  return index < parser->string_reads_size && parser->string_reads[index] == parser->string_pass;
+}
+
+simdjson_inline void json_iterator::set_string_read(token_position position) noexcept {
+  const size_t index = size_t(position - parser->implementation->structural_indexes.get());
+  if (index < parser->string_reads_size) { parser->string_reads[index] = parser->string_pass; }
 }
 
 #endif

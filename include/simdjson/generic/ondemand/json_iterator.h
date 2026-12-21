@@ -168,6 +168,12 @@ public:
   simdjson_inline bool is_alive() const noexcept;
 
   /**
+   * The error to return once the iterator is not alive: the fatal error that
+   * made it abandon the document, or UNINITIALIZED.
+   */
+  simdjson_inline error_code dead_error() const noexcept;
+
+  /**
    * Abandon this iterator, setting depth to 0 (as if the document is finished).
    */
   simdjson_inline void abandon() noexcept;
@@ -336,6 +342,9 @@ public:
 #if SIMDJSON_DEVELOPMENT_CHECKS
   simdjson_inline token_position start_position(depth_t depth) const noexcept;
   simdjson_inline void set_start_position(depth_t depth, token_position position) noexcept;
+  /** Whether the string at this position was read since string_buf was last reused from its beginning. */
+  simdjson_inline bool is_string_read(token_position position) const noexcept;
+  simdjson_inline void set_string_read(token_position position) noexcept;
 #endif
 
   /* Useful for debugging and logging purposes. */
@@ -360,7 +369,8 @@ public:
    * and it may be expensive. It is expected that it will be rarely called.
    * It does not attempt to match { with } and [ with ].
    */
-  inline bool balanced() const noexcept;
+  simdjson_inline bool balanced() const noexcept;
+  static bool balanced(const uint8_t *json, token_position first, token_position last) noexcept;
 protected:
   simdjson_inline json_iterator(const uint8_t *buf, ondemand::parser *parser) noexcept;
 #ifdef SIMDJSON_EXPERIMENTAL_ALLOW_INCOMPLETE_JSON
