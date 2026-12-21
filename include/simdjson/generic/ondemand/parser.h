@@ -461,6 +461,8 @@ public:
    * string buffer.
    */
   bool string_buffer_overflow(const uint8_t *string_buf_loc) const noexcept;
+  /** Forget which strings were read: string_buf is reused from its beginning. */
+  void start_string_pass() noexcept;
 #endif
 
   /**
@@ -502,6 +504,13 @@ private:
   simdjson_warn_unused simdjson_inline error_code visit_one_pass(const uint8_t *buf, size_t len, V &visitor, bool &visitor_failed);
   /** @private [for benchmarking access] The implementation to use */
   std::unique_ptr<simdjson::internal::dom_parser_implementation> implementation{};
+  /**
+   * Stray punctuation after the complete documents of the last stream batch.
+   * SUCCESS when there is none. An allocation failure is not recorded here.
+   */
+  error_code invalid_tail_error{SUCCESS};
+  /** Offset of invalid_tail_error within that batch. */
+  uint32_t invalid_tail_offset{0};
   size_t _capacity{0};
   size_t _max_capacity;
   size_t _max_depth{DEFAULT_MAX_DEPTH};
@@ -515,6 +524,11 @@ private:
 
 #if SIMDJSON_DEVELOPMENT_CHECKS
   std::unique_ptr<token_position[]> start_positions{};
+  // For each structural index, the string_buf pass during which the string there was last read.
+  std::unique_ptr<uint32_t[]> string_reads{};
+  size_t string_reads_size{0};
+  // The current pass: incremented each time string_buf is reused from its beginning.
+  uint32_t string_pass{1};
 #endif
 
   friend class json_iterator;

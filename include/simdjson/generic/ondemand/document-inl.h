@@ -168,7 +168,7 @@ inline int32_t document::current_depth() const noexcept {
 }
 
 inline bool document::at_end() const noexcept {
-  return iter.at_end();
+  return iter.is_alive() && iter.at_end();
 }
 
 
@@ -194,6 +194,7 @@ simdjson_inline simdjson_result<value> document::get_value() noexcept {
 
   // It is the convention throughout the code that  the macro `SIMDJSON_DEVELOPMENT_CHECKS` determines whether
   // we check for OUT_OF_ORDER_ITERATION. Proper on::demand code should never trigger this error.
+  if (!iter.is_alive()) { return iter.dead_error(); }
 #if SIMDJSON_DEVELOPMENT_CHECKS
   if (!iter.at_root()) { return OUT_OF_ORDER_ITERATION; }
 #endif
@@ -320,6 +321,7 @@ simdjson_inline simdjson_result<bool> document::get_bool() noexcept {
   return get_root_value_iterator().get_root_bool(true);
 }
 simdjson_inline simdjson_result<bool> document::is_null() noexcept {
+  if (!iter.is_alive()) { return iter.dead_error(); }
   return get_root_value_iterator().is_root_null(true);
 }
 
@@ -448,6 +450,7 @@ simdjson_inline simdjson_result<value> document::operator[](const char *key) & n
 }
 
 simdjson_warn_unused simdjson_inline error_code document::consume() noexcept {
+  if (!iter.is_alive()) { return iter.dead_error(); }
   bool scalar = false;
   auto error = is_scalar().get(scalar);
   if(error) { return error; }
@@ -505,6 +508,7 @@ simdjson_inline simdjson_result<std::string_view> document::raw_json() noexcept 
 }
 
 simdjson_inline simdjson_result<json_type> document::type() noexcept {
+  if (!iter.is_alive()) { return iter.dead_error(); }
   return get_root_value_iterator().type();
 }
 
@@ -629,43 +633,10 @@ simdjson_inline error_code document::for_each_at_path_with_wildcard(std::string_
 template<constevalutil::fixed_string... FieldNames, typename T>
   requires(std::is_class_v<T> && (sizeof...(FieldNames) > 0))
 simdjson_warn_unused simdjson_inline error_code document::extract_into(T& out) & noexcept {
-  // Helper to check if a field name matches any of the requested fields
-  auto should_extract = [](std::string_view field_name) constexpr -> bool {
-    return ((FieldNames.view() == field_name) || ...);
-  };
+  static_assert(simdjson::detail::requested_json_keys_match_members<FieldNames...>(^^T, true),
+                "extract_into: a requested field name does not match exactly one member of T (after rename, alias and skip)");
 
-  // Iterate through all members of T using reflection
-  template for (constexpr auto mem : std::define_static_array(
-      std::meta::nonstatic_data_members_of(^^T, std::meta::access_context::unchecked()))) {
-
-    if constexpr (!std::meta::is_const(mem) && std::meta::is_public(mem)) {
-      constexpr std::string_view key = std::define_static_string(std::meta::identifier_of(mem));
-
-      // Only extract this field if it's in our list of requested fields
-      if constexpr (should_extract(key)) {
-        // Try to find and extract the field
-        if constexpr (concepts::optional_type<decltype(out.[:mem:])>) {
-          // For optional fields, it's ok if they're missing
-          auto field_result = find_field_unordered(key);
-          if (!field_result.error()) {
-            auto error = field_result.get(out.[:mem:]);
-            if (error && error != NO_SUCH_FIELD) {
-              return error;
-            }
-          } else if (field_result.error() != NO_SUCH_FIELD) {
-            return field_result.error();
-          } else {
-            out.[:mem:].reset();
-          }
-        } else {
-          // For required fields (in the requested list), fail if missing
-          SIMDJSON_TRY((*this)[key].get(out.[:mem:]));
-        }
-      }
-    }
-  };
-
-  return SUCCESS;
+  return key_selector_reflection_detail::extract_members<false, FieldNames...>(*this, out);
 }
 
 #endif // SIMDJSON_SUPPORTS_CONCEPTS && SIMDJSON_STATIC_REFLECTION

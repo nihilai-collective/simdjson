@@ -12,7 +12,7 @@ endif()
 project(
     simdjson
     # The version number is modified by tools/release.py
-    VERSION 5.3.0
+    VERSION 5.5.0
     DESCRIPTION "Parsing gigabytes of JSON per second"
     HOMEPAGE_URL "https://simdjson.org/"
     LANGUAGES CXX C
@@ -29,8 +29,8 @@ string(
 # ---- Options, variables ----
 
 # These version numbers are modified by tools/release.py
-set(SIMDJSON_LIB_VERSION "38.0.0" CACHE STRING "simdjson library version")
-set(SIMDJSON_LIB_SOVERSION "38" CACHE STRING "simdjson library soversion")
+set(SIMDJSON_LIB_VERSION "40.0.0" CACHE STRING "simdjson library version")
+set(SIMDJSON_LIB_SOVERSION "40" CACHE STRING "simdjson library soversion")
 
 option(SIMDJSON_BUILD_STATIC_LIB "Build simdjson_static library along with simdjson (only makes sense if BUILD_SHARED_LIBS=ON)" OFF)
 if(SIMDJSON_BUILD_STATIC_LIB AND NOT BUILD_SHARED_LIBS)
@@ -349,7 +349,7 @@ endif()
 option(SIMDJSON_MINUS_ZERO_AS_FLOAT "Treat -0 as a floating-point value" OFF)
 
 if(SIMDJSON_MINUS_ZERO_AS_FLOAT)
-  simdjson_add_props(target_compile_definitions PRIVATE SIMDJSON_MINUS_ZERO_AS_FLOAT=1)
+  simdjson_add_props(target_compile_definitions PUBLIC SIMDJSON_MINUS_ZERO_AS_FLOAT=1)
 endif(SIMDJSON_MINUS_ZERO_AS_FLOAT)
 
 option(SIMDJSON_ENABLE_NAN_INF "Allow parsing of NaN and Infinity JSON values" OFF)
@@ -402,13 +402,11 @@ if(SIMDJSON_INSTALL)
     include(CMakePackageConfigHelpers)
     include(GNUInstallDirs)
 
-    if(SIMDJSON_SINGLEHEADER)
-      install(
-          FILES singleheader/simdjson.h
-          DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
-          COMPONENT simdjson_Development
-      )
-    endif()
+    install(
+        FILES singleheader/simdjson.h
+        DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
+        COMPONENT simdjson_Development
+    )
 
     install(
         TARGETS simdjson
@@ -467,12 +465,26 @@ if(SIMDJSON_INSTALL)
     join_paths(PKGCONFIG_INCLUDEDIR "\${prefix}" "${CMAKE_INSTALL_INCLUDEDIR}")
     join_paths(PKGCONFIG_LIBDIR "\${prefix}" "${CMAKE_INSTALL_LIBDIR}")
 
+    set(PKGCONFIG_CFLAGS "")
+    if(NOT SIMDJSON_EXCEPTIONS)
+      string(APPEND PKGCONFIG_CFLAGS " -DSIMDJSON_EXCEPTIONS=0")
+    endif()
+    if(SIMDJSON_MINUS_ZERO_AS_FLOAT)
+      string(APPEND PKGCONFIG_CFLAGS " -DSIMDJSON_MINUS_ZERO_AS_FLOAT=1")
+    endif()
+    if(SIMDJSON_ENABLE_NAN_INF)
+      string(APPEND PKGCONFIG_CFLAGS " -DSIMDJSON_ENABLE_NAN_INF=1")
+    endif()
+    if(SIMDJSON_ALLOW_TRAILING_COMMAS)
+      string(APPEND PKGCONFIG_CFLAGS " -DSIMDJSON_ALLOW_TRAILING_COMMAS=1")
+    endif()
     if(SIMDJSON_ENABLE_THREADS)
-      set(PKGCONFIG_CFLAGS "-DSIMDJSON_THREADS_ENABLED=1")
+      string(APPEND PKGCONFIG_CFLAGS " -DSIMDJSON_THREADS_ENABLED=1")
       if(CMAKE_THREAD_LIBS_INIT)
         set(PKGCONFIG_LIBS_PRIVATE "Libs.private: ${CMAKE_THREAD_LIBS_INIT}")
       endif()
     endif()
+    string(STRIP "${PKGCONFIG_CFLAGS}" PKGCONFIG_CFLAGS)
 
     configure_file("simdjson.pc.in" "simdjson.pc" @ONLY)
     install(
