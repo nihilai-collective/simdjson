@@ -50,7 +50,7 @@ jobs:
       BENCHMARK_FILTER: '<(simdjson_ondemand|jsonifier_generic)'
 
     steps:
-      - name: Reject non-target CPU runners (EPYC 9V45 for every avx512 leg, no M1 for neon)
+      - name: Reject non-target CPU runners (EPYC 9V45 for every avx512 leg, any Apple chip for neon)
         id: cpu
         shell: bash
         env:
@@ -70,7 +70,7 @@ jobs:
               ;;
             neon-*)
               CPU=$(sysctl -n machdep.cpu.brand_string)
-              [[ "$CPU" != *M1* ]] && WANTED=true
+              WANTED=true
               ;;
           esac
           echo "CPU: $CPU"
