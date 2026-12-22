@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       leg:
-        description: 'Single leg to run: avx512-gcc, avx512-clang, avx512-msvc, neon-gcc or neon-clang (leave empty for all)'
+        description: 'Single leg to run: avx512-gcc, avx512-clang, avx512-msvc, neon-gcc, neon-gcc-16, neon-clang or neon-clang-24 (leave empty for all but neon-gcc-16 and neon-clang-24)'
         required: false
         default: ''
       attempt:
@@ -68,7 +68,7 @@ jobs:
               CPU=$(powershell -NoProfile -Command "(Get-CimInstance Win32_Processor | Select-Object -First 1).Name" | tr -d '\r' | sed 's/^ *//;s/ *$//')
               [[ "$CPU" == *"AMD EPYC 9V45 96-Core Processor"* ]] && WANTED=true
               ;;
-            neon-gcc|neon-clang)
+            neon-*)
               CPU=$(sysctl -n machdep.cpu.brand_string)
               [[ "$CPU" != *M1* ]] && WANTED=true
               ;;
@@ -132,6 +132,71 @@ jobs:
           [ -n "$DEV_VERSION" ] || { echo "no Homebrew g++ found"; exit 1; }
           echo "CXX_BIN=$(brew --prefix)/bin/g++-$DEV_VERSION" >> $GITHUB_ENV
           echo "C_BIN=$(brew --prefix)/bin/gcc-$DEV_VERSION" >> $GITHUB_ENV
+
+      - name: Setup GCC 16.1 (macOS)
+        if: inputs.leg == 'neon-gcc-16'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALL_UPGRADE: '1'
+        run: |
+          set -euo pipefail
+          brew install ninja
+          brew uninstall --ignore-dependencies gcc 2>/dev/null || true
+          brew tap-new --no-git local/pinned
+          FORMULA="$(brew --repository local/pinned)/Formula/gcc.rb"
+          curl -fsSL https://raw.githubusercontent.com/Homebrew/homebrew-core/4509561fed/Formula/g/gcc.rb -o "$FORMULA"
+          sed -i '' 's|^  bottle do$|  bottle do\
+              root_url "https://ghcr.io/v2/homebrew/core"|' "$FORMULA"
+          brew install --force-bottle local/pinned/gcc
+          PREFIX="$(brew --prefix local/pinned/gcc)"
+          "$PREFIX/bin/g++-16" --version | grep -F 16.1.0
+          echo "CXX_BIN=$PREFIX/bin/g++-16" >> $GITHUB_ENV
+          echo "C_BIN=$PREFIX/bin/gcc-16" >> $GITHUB_ENV
+
+      - name: Restore Clang 24 (macOS)
+        id: clang24
+        if: inputs.leg == 'neon-clang-24'
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/clang-24
+          key: clang-24-6998be03229762fa41b5e9ae295142a8d7fb0660-macos-arm64
+
+      - name: Build Clang 24 (macOS)
+        if: inputs.leg == 'neon-clang-24' && steps.clang24.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          command -v ninja || brew install ninja
+          export SDKROOT="$(xcrun --show-sdk-path)"
+          git init -q "$RUNNER_TEMP/llvm"
+          cd "$RUNNER_TEMP/llvm"
+          git fetch -q --depth 1 https://github.com/llvm/llvm-project.git 6998be03229762fa41b5e9ae295142a8d7fb0660
+          git checkout -q FETCH_HEAD
+          cmake -S llvm -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$HOME/clang-24" \
+            -DCMAKE_C_COMPILER="$(xcrun -f clang)" -DCMAKE_CXX_COMPILER="$(xcrun -f clang++)" \
+            -DLLVM_ENABLE_PROJECTS=clang -DLLVM_TARGETS_TO_BUILD=AArch64 -DLLVM_ENABLE_ASSERTIONS=OFF \
+            -DLLVM_INCLUDE_TESTS=OFF -DLLVM_INCLUDE_EXAMPLES=OFF -DLLVM_INCLUDE_BENCHMARKS=OFF -DCLANG_ENABLE_STATIC_ANALYZER=OFF \
+            -DLLVM_ENABLE_ZLIB=OFF -DLLVM_ENABLE_ZSTD=OFF -DLLVM_ENABLE_LIBXML2=OFF \
+            '-DLLVM_DISTRIBUTION_COMPONENTS=clang;clang-resource-headers'
+          cmake --build build --target install-distribution
+          ln -sf clang "$HOME/clang-24/bin/clang++"
+
+      - name: Save Clang 24 (macOS)
+        if: inputs.leg == 'neon-clang-24' && steps.clang24.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/clang-24
+          key: clang-24-6998be03229762fa41b5e9ae295142a8d7fb0660-macos-arm64
+
+      - name: Setup Clang 24 (macOS)
+        if: inputs.leg == 'neon-clang-24'
+        run: |
+          set -euo pipefail
+          brew install llvm ninja
+          echo "-stdlib++-isystem $(brew --prefix llvm)/include/c++/v1" > "$HOME/clang-24/bin/clang++.cfg"
+          "$HOME/clang-24/bin/clang++" --version | grep -F 'version 24'
+          echo "SDKROOT=$(xcrun --show-sdk-path)" >> $GITHUB_ENV
+          echo "CXX_BIN=$HOME/clang-24/bin/clang++" >> $GITHUB_ENV
+          echo "C_BIN=$HOME/clang-24/bin/clang" >> $GITHUB_ENV
 
       - name: Configure CMake
         run: >-
