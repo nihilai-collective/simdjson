@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       leg:
-        description: 'Single leg to run: avx512 or neon (leave empty for all)'
+        description: 'Single leg to run: avx512-amd, avx512-intel or neon (leave empty for all)'
         required: false
         default: ''
       attempt:
@@ -25,7 +25,7 @@ jobs:
       contents: read
     strategy:
       matrix:
-        leg: [avx512, neon]
+        leg: [avx512-amd, avx512-intel, neon]
 
     steps:
       - name: Dispatch ${{ matrix.leg }} as its own run
@@ -55,7 +55,7 @@ jobs:
         recipe_book_benchmark/benchmark_parsing_recipe_book
 
     steps:
-      - name: Reject non-target CPU runners (EPYC 9V45 for avx512, no M1 for neon)
+      - name: Reject non-target CPU runners (EPYC 9V45 for avx512-amd, Xeon 6975P-C for avx512-intel, no M1 for neon)
         id: cpu
         shell: bash
         env:
@@ -64,10 +64,13 @@ jobs:
         run: |
           WANTED=false
           case "$LEG" in
-            avx512)
+            avx512-*)
               CPU=$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2-)
               CPU=$(echo "$CPU" | sed 's/^ *//;s/ *$//')
-              [[ "$CPU" == *"AMD EPYC 9V45 96-Core Processor"* ]] && WANTED=true
+              case "$LEG" in
+                avx512-amd) [[ "$CPU" == *"AMD EPYC 9V45 96-Core Processor"* ]] && WANTED=true ;;
+                avx512-intel) [[ "$CPU" == *"6975P-C"* ]] && WANTED=true ;;
+              esac
               ;;
             neon)
               CPU=$(sysctl -n machdep.cpu.brand_string)
@@ -123,10 +126,13 @@ jobs:
           mkdir -p results
           if [ "$RUNNER_OS" = "macOS" ]; then sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize; else lscpu; fi | tee results/cpu.txt
           "$CXX_BIN" --version | tee results/compiler.txt
-          for b in $BENCHMARKS; do
-            echo "::group::$(basename $b)"
-            ./build/benchmark/static_reflect/$b 2>&1 | tee "results/$(basename $b).txt"
-            echo "::endgroup::"
+          for round in 1 2 3; do
+            mkdir -p results/$round
+            for b in $BENCHMARKS; do
+              echo "::group::round $round $(basename $b)"
+              ./build/benchmark/static_reflect/$b 2>&1 | tee "results/$round/$(basename $b).txt"
+              echo "::endgroup::"
+            done
           done
 
       - name: Upload results

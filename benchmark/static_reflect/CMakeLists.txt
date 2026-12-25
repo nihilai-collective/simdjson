@@ -18,7 +18,7 @@ target_compile_definitions(glaze INTERFACE SIMDJSON_COMPETITION_GLAZE)
 
 CPMAddPackage(
   NAME jsonifier
-  URL https://github.com/nihilai-collective/jsonifier/archive/c3439359065eae244245cfeae2fc29496f2fa539.zip
+  URL https://github.com/nihilai-collective/jsonifier/archive/31dc169925d767d7940b9ede7c0de948b43bab11.zip
   EXCLUDE_FROM_ALL YES
 )
 target_compile_definitions(Jsonifier INTERFACE SIMDJSON_COMPETITION_JSONIFIER)
