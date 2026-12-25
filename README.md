@@ -13,7 +13,7 @@ approach. The simdjson library uses commonly available SIMD instructions and mic
 to parse JSON 4x  faster than RapidJSON and 25x faster than JSON for Modern C++.
 
 * **Fast:** Over 4x faster than commonly used production-grade JSON parsers.
-* **Record Breaking Features:** Minify JSON  at 6 GB/s, validate UTF-8  at 13 GB/s,  NDJSON at 3.5 GB/s.
+* **Record Breaking Features:** Minify JSON at up to 20 GB/s, validate UTF-8 at 14 to 45 GB/s, NDJSON at 6 GB/s.
 * **Easy:** First-class, easy to use and carefully documented APIs.
 * **Strict:** Full JSON and UTF-8 validation, lossless parsing. Performance with no compromises.
 * **Automatic:** Selects a CPU-tailored parser at runtime. No configuration needed.
@@ -195,7 +195,7 @@ The simdjson organization maintains libraries and tools built on simdjson:
 - [fastsimdjson](https://github.com/simdjson/fastpysimdjson): our official Python bindings (`pip install fastsimdjson`). A drop-in replacement for the `json` module's `loads`, `load`, `dumps` and `dump`, over 3 times faster than the standard library. It also offers lazy parsing, multithreaded NDJSON with free-threaded Python, and conversion to Apache Arrow and MessagePack.
 - [simdjson_arrow](https://github.com/simdjson/simdjson_arrow): reads newline-delimited JSON into [Apache Arrow](https://arrow.apache.org/) record batches, and writes Arrow record batches as JSON, on one thread or many. Several times faster than Arrow C++'s own JSON reader.
 - [simdjson_msgpack](https://github.com/simdjson/simdjson_msgpack): converts JSON to [MessagePack](https://msgpack.org/) and back, one document or many, on many threads.
-- [sjq](https://github.com/simdjson/sjq): a jq-compatible command-line JSON processor, ten to a hundred times faster than jq on large inputs. Prebuilt binaries for Linux, macOS and Windows.
+- [sjq](https://github.com/simdjson/sjq): a jq-compatible command-line JSON processor, ten to almost two hundred times faster than jq on large inputs. Prebuilt binaries for Linux, macOS and Windows, also through Homebrew (`brew install simdjson/tap/sjq`) and Scoop.
 
 Bindings and Ports of simdjson
 ------------------------------
@@ -223,6 +223,7 @@ We distinguish between "bindings" (which just wrap the C++ code) and a port to a
 - [hermes-json](https://hackage.haskell.org/package/hermes-json): haskell bindings.
 - [zimdjson](https://github.com/EzequielRamis/zimdjson): Zig port.
 - [simdjzon](https://github.com/travisstaloch/simdjzon): Zig port.
+- [simdjson-zig](https://github.com/ephraimkunz/simdjson-zig): Zig bindings.
 - [JSON-Simd](https://github.com/rawleyfowler/JSON-simd): Raku bindings.
 - [JSON::SIMD](https://metacpan.org/pod/JSON::SIMD): Perl bindings; fully-featured JSON module that uses simdjson for decoding.
 - [gemmaJSON](https://github.com/sainttttt/gemmaJSON): Nim JSON parser based on simdjson bindings.

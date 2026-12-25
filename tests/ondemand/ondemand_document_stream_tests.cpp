@@ -758,6 +758,47 @@ namespace document_stream_tests {
         TEST_SUCCEED();
     }
 
+    // A comma_delimited batch that ends inside a string stops before it. When
+    // the last document left in the batch is a scalar after two others, it
+    // used to read as an empty token: get_int64() returned INCORRECT_TYPE.
+    bool comma_delimited_scalar_before_string_at_batch_end() {
+        TEST_START();
+        struct case_t { std::string json; size_t min_batch_size; int64_t numbers[3]; };
+        const std::vector<case_t> cases = {
+            {"101,102,103,\"abcdefghijklmnopqrstuvwxyz\"", 32, {101, 102, 103}},
+            {"[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15],102,103,\"abcdefghijklmnopqrstuvwxyz\"", 38, {0, 102, 103}},
+        };
+        for (const auto &c : cases) {
+            padded_string json(c.json);
+            for (size_t batch_size = c.min_batch_size; batch_size <= json.size(); batch_size++) {
+                ondemand::parser parser;
+                ondemand::document_stream stream;
+                ASSERT_SUCCESS(parser.iterate_many(json, batch_size, stream_format::comma_delimited).get(stream));
+                size_t counter{0};
+                for (auto i = stream.begin(); i != stream.end(); ++i) {
+                    ASSERT_TRUE(counter < 4);
+                    auto doc = *i;
+                    if (counter == 3) {
+                        std::string_view s;
+                        ASSERT_SUCCESS(doc.get_string().get(s));
+                        ASSERT_EQUAL(s, "abcdefghijklmnopqrstuvwxyz");
+                    } else if (c.numbers[counter] != 0) {
+                        int64_t v;
+                        ASSERT_SUCCESS(doc.get_int64().get(v));
+                        ASSERT_EQUAL(v, c.numbers[counter]);
+                    } else {
+                        size_t count;
+                        ASSERT_SUCCESS(doc.count_elements().get(count));
+                        ASSERT_EQUAL(count, 15);
+                    }
+                    counter++;
+                }
+                ASSERT_EQUAL(counter, 4);
+            }
+        }
+        TEST_SUCCEED();
+    }
+
     bool truncated_unclosed_string() {
         TEST_START();
         // The last JSON document is intentionally truncated.
@@ -1228,6 +1269,38 @@ namespace document_stream_tests {
         }
         TEST_SUCCEED();
     }
+    bool commas_only_batch_before_string_cut_by_comma_delimited_batch() {
+        TEST_START();
+        std::string json = ",";
+        json.append(29, ' ').append("\" [1, 2, 3], aaaaa, \" , 42");
+        const padded_string input(json);
+        const implementation *active = get_active_implementation();
+        for (const implementation *impl : get_available_implementations()) {
+            if (!impl->supported_by_runtime_system()) { continue; }
+            get_active_implementation() = impl;
+            std::cout << "    " << impl->name() << std::endl;
+            ondemand::parser parser;
+            ondemand::document_stream stream;
+            ASSERT_SUCCESS(parser.iterate_many(input, 32, stream_format::comma_delimited).get(stream));
+            size_t count{0};
+            for (auto i = stream.begin(); i != stream.end(); ++i) {
+                ASSERT_TRUE(count < 2);
+                if (count == 0) {
+                    std::string_view str;
+                    ASSERT_SUCCESS((*i).get_string().get(str));
+                    ASSERT_EQUAL(str, " [1, 2, 3], aaaaa, ");
+                } else {
+                    int64_t number;
+                    ASSERT_SUCCESS((*i).get_int64().get(number));
+                    ASSERT_EQUAL(number, 42);
+                }
+                count++;
+            }
+            ASSERT_EQUAL(count, 2);
+        }
+        get_active_implementation() = active;
+        TEST_SUCCEED();
+    }
     bool test_leading_spaces() {
         TEST_START();
         auto input = R"(                               [1,1] [1,2] [1,3]  [1,4] [1,5] [1,6] [1,7] [1,8] [1,9] [1,10] [1,11] [1,12] [1,13] [1,14] [1,15] )"_padded;;
@@ -1665,6 +1738,181 @@ namespace document_stream_tests {
             ASSERT_EQUAL( i, c.expected.size() );
             ASSERT_EQUAL( stream.truncated_bytes(), c.truncated );
         }
+        TEST_SUCCEED();
+    }
+
+    // A finished document before a stray comma or colon stays in the stream.
+    // The punctuation is reported on its own, not glued onto that document.
+    bool document_before_stray_comma_or_colon() {
+        TEST_START();
+        struct test_case {
+            stream_format format;
+            std::string input;
+            std::vector<std::string_view> expected;
+            std::string_view error_source; // empty when the stream ends cleanly
+        };
+        const std::vector<test_case> cases = {
+            {stream_format::whitespace_delimited, R"({"ok":1} {"ok":2},)",
+             {R"({"ok":1})", R"({"ok":2})"}, ","},
+            {stream_format::whitespace_delimited, R"({"ok":1} {"ok":2}:)",
+             {R"({"ok":1})", R"({"ok":2})"}, ":"},
+            {stream_format::whitespace_delimited, R"({"a":1},{"b":2},)",
+             {R"({"a":1})"}, R"(,{"b":2},)"},
+            {stream_format::whitespace_delimited, R"({"a":1},{"b":2}:)",
+             {R"({"a":1})"}, R"(,{"b":2}:)"},
+            {stream_format::comma_delimited, R"({"a":1},{"b":2}:)",
+             {R"({"a":1})", R"({"b":2})"}, ":"},
+            {stream_format::comma_delimited, R"({"a":1},{"b":2},)",
+             {R"({"a":1})", R"({"b":2})"}, ""},
+            {stream_format::comma_delimited, R"({"a":1},{"b":2})",
+             {R"({"a":1})", R"({"b":2})"}, ""},
+            {stream_format::whitespace_delimited, R"({"ok":1} {"ok":2})",
+             {R"({"ok":1})", R"({"ok":2})"}, ""},
+        };
+        for (const auto &c : cases) {
+            padded_string json(c.input);
+            ondemand::parser parser;
+            ondemand::document_stream stream;
+            ASSERT_SUCCESS( parser.iterate_many(json, ondemand::DEFAULT_BATCH_SIZE, c.format).get(stream) );
+            auto i = stream.begin();
+            for (std::string_view want : c.expected) {
+                ASSERT_TRUE( i != stream.end() );
+                ondemand::document_reference doc;
+                ASSERT_SUCCESS( (*i).get(doc) );
+                std::string_view raw;
+                ASSERT_SUCCESS( doc.raw_json().get(raw) );
+                ASSERT_EQUAL( raw, want );
+                ++i;
+            }
+            if (!c.error_source.empty()) {
+                ASSERT_TRUE( i != stream.end() );
+                ASSERT_ERROR( i.error(), TAPE_ERROR );
+                ASSERT_EQUAL( i.source(), c.error_source );
+                ++i;
+            }
+            ASSERT_TRUE( i == stream.end() );
+        }
+        TEST_SUCCEED();
+    }
+
+    // A stray colon before another value is not a document, including when a
+    // batch boundary falls on it and the next batch ends in an ordinary object.
+    bool stray_colon_is_not_a_document() {
+        TEST_START();
+        struct test_case {
+            stream_format format;
+            std::string input;
+            size_t batch_size;
+            std::vector<std::string_view> expected;
+        };
+        std::string sequence;
+        for (int n = 0; n < 3; n++) { sequence += "\x1e{\"a\":1}\n"; }
+        sequence += ':';
+        sequence += "\x1e{\"b\":2}\n";
+        const std::vector<test_case> cases = {
+            {stream_format::comma_delimited,
+             R"({"a":1},{"a":1},{"a":1},{"a":1}:{"b":2})", 32,
+             {R"({"a":1})", R"({"a":1})", R"({"a":1})", R"({"a":1})"}},
+            {stream_format::comma_delimited,
+             R"({"a":1},{"a":1},{"a":1},:{"b":2},{"c":4})", 32,
+             {R"({"a":1})", R"({"a":1})", R"({"a":1})"}},
+            {stream_format::comma_delimited, R"({"a":1}:{"b":2})", 1000000,
+             {R"({"a":1})"}},
+            {stream_format::comma_delimited, R"({"a":1},{"b":2}:{"c":3})", 1000000,
+             {R"({"a":1})", R"({"b":2})"}},
+            {stream_format::json_sequence, sequence, 32,
+             {R"({"a":1})", R"({"a":1})", R"({"a":1})"}},
+        };
+        const bool threaded_modes[] = {
+            false
+#ifdef SIMDJSON_THREADS_ENABLED
+            , true
+#endif
+        };
+        for (bool threaded : threaded_modes) {
+            for (const auto &c : cases) {
+                padded_string json(c.input);
+                ondemand::parser parser;
+                parser.threaded = threaded;
+                ondemand::document_stream stream;
+                ASSERT_SUCCESS(parser.iterate_many(json, c.batch_size, c.format).get(stream));
+                auto i = stream.begin();
+                for (std::string_view want : c.expected) {
+                    ASSERT_TRUE(i != stream.end());
+                    ondemand::document_reference doc;
+                    ASSERT_SUCCESS((*i).get(doc));
+                    std::string_view raw;
+                    ASSERT_SUCCESS(doc.raw_json().get(raw));
+                    ASSERT_EQUAL(raw, want);
+                    ++i;
+                }
+                ASSERT_TRUE(i != stream.end());
+                ASSERT_ERROR(i.error(), TAPE_ERROR);
+                ASSERT_TRUE(!i.source().empty() && i.source().front() == ':');
+                ++i;
+                ASSERT_TRUE(i == stream.end());
+            }
+        }
+        TEST_SUCCEED();
+    }
+
+    // A parser allocated past the default 1024 levels must still return a
+    // finished document nested more deeply than that, then the document after it.
+    bool deep_array_element_respects_parser_depth() {
+        TEST_START();
+        for (size_t levels : {size_t(1025), size_t(5000)}) {
+            std::string element = "0";
+            for (size_t i = 0; i < levels; i++) {
+                element.insert(element.begin(), '[');
+                element.push_back(']');
+            }
+            std::string input = "[" + element + ",{}]";
+            padded_string json(input);
+            ondemand::parser parser;
+            ASSERT_SUCCESS(parser.allocate(json.size() + 1024, levels + 8));
+            ondemand::document_stream stream;
+            ASSERT_SUCCESS(parser.iterate_many(json, json.size(), stream_format::comma_delimited_array).get(stream));
+            auto i = stream.begin();
+            ASSERT_TRUE(i != stream.end());
+            ondemand::document_reference doc;
+            ASSERT_SUCCESS((*i).get(doc));
+            ++i;
+            ASSERT_TRUE(i != stream.end());
+            ASSERT_SUCCESS((*i).get(doc));
+            std::string_view raw;
+            ASSERT_SUCCESS(doc.raw_json().get(raw));
+            ASSERT_EQUAL(raw, "{}");
+            ++i;
+            ASSERT_TRUE(i == stream.end());
+        }
+        TEST_SUCCEED();
+    }
+
+    // max_depth is a development check. A smaller value must not drop a valid
+    // deeper document from a release stream, and a large value must still
+    // parse a shallow array.
+    bool small_max_depth_keeps_nested_document() {
+        TEST_START();
+        padded_string json(std::string("[{},[[[0]]]]"));
+        ondemand::parser parser;
+        ASSERT_SUCCESS(parser.allocate(4096, 2));
+        ondemand::document_stream stream;
+        ASSERT_SUCCESS(parser.iterate_many(json, json.size(), stream_format::comma_delimited_array).get(stream));
+        auto i = stream.begin();
+        ASSERT_TRUE(i != stream.end());
+        ondemand::document_reference doc;
+        ASSERT_SUCCESS((*i).get(doc));
+        std::string_view raw;
+        ASSERT_SUCCESS(doc.raw_json().get(raw));
+        ASSERT_EQUAL(raw, "{}");
+        ++i;
+        ASSERT_TRUE(i != stream.end());
+        ASSERT_SUCCESS((*i).get(doc));
+        ASSERT_SUCCESS(doc.raw_json().get(raw));
+        ASSERT_EQUAL(raw, "[[[0]]]");
+        ++i;
+        ASSERT_TRUE(i == stream.end());
+        ASSERT_EQUAL(stream.truncated_bytes(), 0);
         TEST_SUCCEED();
     }
 
@@ -3319,6 +3567,33 @@ namespace document_stream_tests {
     // With threads, every other batch is parsed by the stream's own parser,
     // which is then swapped with the caller's: it must use the caller's
     // settings, and the caller's parser must keep them after the stream.
+    // Issue #3159: moving to or from a stream whose stage 1 thread is busy.
+    bool move_started_stream() {
+        TEST_START();
+        std::string json;
+        for (int i = 0; i < 300; i++) {
+            json.append("{\"id\":").append(std::to_string(i)).append(",\"pad\":\"xxxxxxxxxxxxxxxx\"}\n");
+        }
+        auto input = padded_string(json);
+        ondemand::parser parser;
+        for (int round = 0; round < 500; round++) {
+            ondemand::document_stream stream;
+            ASSERT_SUCCESS(parser.iterate_many(input, 256).get(stream));
+            auto it = stream.begin();
+            ondemand::document_reference doc;
+            int64_t id;
+            ASSERT_SUCCESS((*it).get(doc));
+            ASSERT_SUCCESS(doc["id"].get_int64().get(id));
+            ASSERT_EQUAL(id, 0);
+            if (round % 2 == 0) {
+                stream = ondemand::document_stream();
+            } else {
+                ondemand::document_stream moved(std::move(stream));
+            }
+        }
+        TEST_SUCCEED();
+    }
+
     bool iterate_many_threaded_parser_settings() {
         TEST_START();
         // Each document is nested deeper than DEFAULT_MAX_DEPTH and fills a batch.
@@ -3382,6 +3657,7 @@ bool run() {
         return
             shrinking_batch_size_reuses_buffers() &&
             iterate_many_threaded_parser_settings() &&
+            move_started_stream() &&
             stream_stops_after_fatal_error() &&
 #if SIMDJSON_STATIC_REFLECTION
             reflection_stream_tests() &&
@@ -3389,6 +3665,7 @@ bool run() {
             json_sequence_tests() &&
             truncated_bytes_filtered_formats() &&
             json_sequence_string_record_at_batch_end() &&
+            comma_delimited_scalar_before_string_at_batch_end() &&
             comma_delimited_tests() &&
             stdstring_with_format() &&
             issue2181() &&
@@ -3438,6 +3715,7 @@ bool run() {
             whitespace_only_middle_batch() &&
             white_space_before_string_cut_by_batch() &&
             white_space_before_document_cut_by_comma_delimited_batch() &&
+            commas_only_batch_before_string_cut_by_comma_delimited_batch() &&
             test_leading_spaces() &&
             test_crazy_leading_spaces() &&
             adversarial_single_document() &&
@@ -3450,6 +3728,10 @@ bool run() {
             newline_delimited_scalars() &&
             raw_json_of_scalar_documents() &&
             raw_json_ends_on_the_document() &&
+            document_before_stray_comma_or_colon() &&
+            stray_colon_is_not_a_document() &&
+            deep_array_element_respects_parser_depth() &&
+            small_max_depth_keeps_nested_document() &&
             raw_json_token_in_truncated_last_document() &&
             newline_delimited_agrees_with_default() &&
             stress_data_race() &&

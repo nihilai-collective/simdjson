@@ -10,6 +10,7 @@
 
 #include <simdjson/fallback/begin.h>
 #include <generic/stage1/find_next_document_index.h>
+#include <generic/stage1/json_comment_scanner.h>
 #include <generic/stage2/stringparsing.h>
 #include <generic/stage2/logger.h>
 #include <generic/stage2/json_iterator.h>
@@ -84,7 +85,7 @@ simdjson_inline void validate_utf8_character() {
   if ((buf[idx] & 0x20) == 0) {
     // missing continuation
     if (simdjson_unlikely(idx+1 >= len || !is_continuation(buf[idx+1]))) {
-      if (idx+1 >= len && (is_streaming(partial) || is_cut_by_end(2))) { idx = len; return; }
+      if (idx+1 >= len && is_cut_by_end(2)) { idx = len; return; }
       error = UTF8_ERROR;
       idx++;
       return;
@@ -99,7 +100,7 @@ simdjson_inline void validate_utf8_character() {
   if ((buf[idx] & 0x10) == 0) {
     // missing continuation
     if (simdjson_unlikely(idx+2 >= len || !is_continuation(buf[idx+1]) || !is_continuation(buf[idx+2]))) {
-      if (idx+2 >= len && (is_streaming(partial) || is_cut_by_end(3))) { idx = len; return; }
+      if (idx+2 >= len && is_cut_by_end(3)) { idx = len; return; }
       error = UTF8_ERROR;
       idx++;
       return;
@@ -115,7 +116,7 @@ simdjson_inline void validate_utf8_character() {
   // 4-byte
   // missing continuation
   if (simdjson_unlikely(idx+3 >= len || !is_continuation(buf[idx+1]) || !is_continuation(buf[idx+2]) || !is_continuation(buf[idx+3]))) {
-    if (idx+3 >= len && (is_streaming(partial) || is_cut_by_end(4))) { idx = len; return; }
+    if (idx+3 >= len && is_cut_by_end(4)) { idx = len; return; }
     error = UTF8_ERROR;
     idx++;
     return;
@@ -192,6 +193,56 @@ simdjson_inline bool char_is_ascii_stop(uint8_t c) {
   return char_is_type(c, CHAR_TYPE_ESC_ASCII | CHAR_TYPE_NON_ASCII);
 }
 
+// Whether the bytes up to and including i end with an odd number of backslashes.
+static simdjson_never_inline bool ends_with_odd_backslashes(const uint8_t *buf, uint32_t i) {
+  bool odd = false;
+  while (buf[i] == '\\') {
+    odd = !odd;
+    if (i == 0) { break; }
+    i--;
+  }
+  return odd;
+}
+
+// Whether the byte at i is white space, an operator or an unescaped quote.
+static simdjson_inline bool ends_token(const uint8_t *buf, uint32_t i) {
+  switch (buf[i]) {
+    case ' ': case '\t': case '\n': case '\r':
+    case '[': case ']': case '{': case '}': case ',': case ':':
+      return true;
+    case '"':
+      return i == 0 || !ends_with_odd_backslashes(buf, i - 1);
+    default:
+      return false;
+  }
+}
+
+// As in json_scanner.h, a quote that touches the scalar before it does not start
+// a token. This is never valid JSON, so scan() indexes such quotes like others
+// and they are removed here. Returns the new end. Not inlined, and static, so
+// that the members stay in registers in scan(). In a JSON sequence, a quote after
+// an RS starts a record: it stays.
+static simdjson_never_inline uint32_t *remove_quotes_after_scalars(const uint8_t *buf, uint32_t *begin, uint32_t *end, bool keep_last, bool json_sequence) {
+  uint32_t *const last = keep_last ? end - 1 : end;
+  uint32_t *out = begin;
+  for (const uint32_t *in = begin; in != last; in++) {
+    const uint32_t i = *in;
+    if (buf[i] != '"' || i == 0 || ends_token(buf, i - 1) || (json_sequence && buf[i - 1] == 0x1E)) { *out++ = i; }
+  }
+  if (keep_last) { *out++ = *last; }
+  return out;
+}
+
+static const uint32_t QUOTE_AFTER_SCALAR = 1;
+static const uint32_t QUOTE_AFTER_RS = 2;
+
+// Classifies the quote that follows the scalar ending at last. Returns 0 when the
+// quote is escaped.
+static simdjson_never_inline uint32_t classify_touching_quote(const uint8_t *buf, uint32_t last) {
+  if (buf[last] == 0x1E) { return QUOTE_AFTER_RS; }
+  return ends_with_odd_backslashes(buf, last) ? 0 : QUOTE_AFTER_SCALAR;
+}
+
 // Returns true if the string is unclosed.
 simdjson_inline bool validate_string() {
   idx++; // skip first quote
@@ -205,11 +256,13 @@ simdjson_inline bool validate_string() {
       return false;
     }
     if (buf[idx] == '\\') {
+      // Length first. parse_unpadded has no byte past len.
+      if (idx + 1 < len && simdjson_unlikely(buf[idx + 1] < 0x20)) { unescaped_chars = true; }
       idx += 2;
     } else if (simdjson_unlikely(buf[idx] & 0x80)) {
       validate_utf8_character();
     } else {
-      if (buf[idx] < 0x20) { error = UNESCAPED_CHARS; }
+      if (buf[idx] < 0x20) { unescaped_chars = true; }
       idx++;
     }
   }
@@ -222,6 +275,7 @@ simdjson_inline bool validate_string() {
 //
 simdjson_warn_unused simdjson_inline error_code scan() {
   bool unclosed_string = false;
+  uint32_t touching_quotes = 0;
   for (;idx<len;idx++) {
     do {
       if (!char_is_space(buf[idx])) { break; }
@@ -238,17 +292,26 @@ simdjson_warn_unused simdjson_inline error_code scan() {
     // Primitive or invalid character (invalid characters will be checked in stage 2)
     } else {
       // Anything else, add the structural and go until we find the next one.
-      // We also stop on RS (0x1E) so that RFC 7464 json_sequence inputs
-      // like `\x1e"a"\x1e"b"` produce a separate structural for each RS
-      // rather than being absorbed into a single primitive run, and on '"'
-      // so that an unclosed string still reaches validate_string(). Neither
-      // can occur inside a valid primitive.
+      // We also stop on '"' so that an unclosed string still reaches
+      // validate_string().
       add_structural();
-      while (idx+1<len && !char_is_space_or_operator(buf[idx+1]) &&
-             buf[idx+1] != 0x1e && buf[idx+1] != '"') {
+      while (idx+1<len && !char_is_space_or_operator(buf[idx+1])) {
+        if (simdjson_unlikely(buf[idx+1] == '"')) {
+          const uint32_t kind = classify_touching_quote(buf, idx);
+          touching_quotes |= kind;
+          if (kind != 0) { break; }
+        }
         idx++;
-      };
+      }
     }
+  }
+  const bool json_sequence = partial == stage1_mode::json_sequence_partial || partial == stage1_mode::json_sequence_final;
+  if (json_sequence) { touching_quotes &= ~QUOTE_AFTER_RS; }
+  if (simdjson_unlikely(touching_quotes != 0)) {
+    // The truncation below drops the last index when a string is unclosed. As in
+    // the SIMD kernels, that is the scalar when the quote touches one. The JSON
+    // sequence modes need the position of the quote instead.
+    next_structural_index = remove_quotes_after_scalars(buf, parser.structural_indexes.get(), next_structural_index, unclosed_string && json_sequence, json_sequence);
   }
   // We pad beyond.
   // https://github.com/simdjson/simdjson/issues/906
@@ -257,8 +320,12 @@ simdjson_warn_unused simdjson_inline error_code scan() {
   next_structural_index[1] = len;
   next_structural_index[2] = 0;
   parser.n_structural_indexes = uint32_t(next_structural_index - parser.structural_indexes.get());
-  if (simdjson_unlikely(parser.n_structural_indexes == 0)) { return EMPTY; }
   parser.next_structural_index = 0;
+  // As in json_structural_indexer.h, before any truncation can discard it.
+  if (simdjson_unlikely(unescaped_chars)) { return UNESCAPED_CHARS; }
+  if (simdjson_unlikely(parser.n_structural_indexes == 0)) { return EMPTY; }
+  // Return a UTF-8 error before streaming truncation.
+  if (error != SUCCESS) { return error; }
   if (partial == stage1_mode::streaming_partial) {
     if(unclosed_string) {
       parser.n_structural_indexes--;
@@ -374,6 +441,8 @@ simdjson_warn_unused simdjson_inline error_code scan() {
     }
     parser.n_structural_indexes = new_structural_indexes;
     parser.structural_indexes[parser.n_structural_indexes] = next_batch_start;
+    // As in json_structural_indexer.h: the index past the new end may be stale.
+    parser.structural_indexes[parser.n_structural_indexes + 1] = next_batch_start;
   } else if (partial == stage1_mode::comma_delimited_final) {
     // Comma-delimited: final batch, last document extends to EOF
     if(unclosed_string) { parser.n_structural_indexes--; }
@@ -397,6 +466,7 @@ private:
   uint32_t len;
   uint32_t idx{0};
   error_code error{SUCCESS};
+  bool unescaped_chars{false};
   stage1_mode partial;
 }; // structural_scanner
 
@@ -444,6 +514,13 @@ static uint8_t jump_table[256 * 3] = {
     1, 0, 1, 1, 0, 1, 1, 0, 1, 1, 0, 1, 1, 0, 1, 1, 0, 1, 1, 0, 1, 1, 0, 1, 1,
     0, 1, 1, 0, 1, 1, 0, 1, 1, 0, 1, 1, 0, 1, 1, 0, 1, 1,
 };
+
+simdjson_warn_unused error_code implementation::strip_comments(const uint8_t *src, uint8_t *dst, size_t len) const noexcept {
+  if (src != dst && len != 0) { std::memcpy(dst, src, len); }
+  stage1::json_comment_scanner scanner{};
+  scanner.scan(dst, 0, len);
+  return scanner.finish();
+}
 
 simdjson_warn_unused error_code implementation::minify(const uint8_t *buf, size_t len, uint8_t *dst, size_t &dst_len) const noexcept {
   size_t i = 0, pos = 0;
