@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       leg:
-        description: 'Single leg to run: avx512-gcc, avx512-clang, avx512-msvc, neon-gcc, neon-gcc-16, neon-clang or neon-clang-24 (leave empty for all but neon-gcc-16 and neon-clang-24)'
+        description: 'Single leg to run: avx512-amd-gcc, avx512-amd-clang, avx512-amd-msvc, avx512-intel-gcc, avx512-intel-clang, avx512-intel-msvc, neon-gcc, neon-gcc-16, neon-clang or neon-clang-24 (leave empty for all but neon-gcc-16 and neon-clang-24)'
         required: false
         default: ''
       attempt:
@@ -25,7 +25,7 @@ jobs:
       contents: read
     strategy:
       matrix:
-        leg: [avx512-gcc, avx512-clang, avx512-msvc, neon-gcc, neon-clang]
+        leg: [avx512-amd-gcc, avx512-amd-clang, avx512-amd-msvc, avx512-intel-gcc, avx512-intel-clang, avx512-intel-msvc, neon-gcc, neon-clang]
 
     steps:
       - name: Dispatch ${{ matrix.leg }} as its own run
@@ -40,8 +40,8 @@ jobs:
 
   build:
     if: inputs.leg != ''
-    runs-on: ${{ startsWith(inputs.leg, 'neon') && 'macos-latest' || inputs.leg == 'avx512-msvc' && 'windows-latest' || 'ubuntu-latest' }}
-    container: ${{ inputs.leg == 'avx512-gcc' && 'gcc:16' || '' }}
+    runs-on: ${{ startsWith(inputs.leg, 'neon') && 'macos-latest' || endsWith(inputs.leg, '-msvc') && 'windows-latest' || 'ubuntu-latest' }}
+    container: ${{ startsWith(inputs.leg, 'avx512') && endsWith(inputs.leg, '-gcc') && 'gcc:16' || '' }}
     name: Benchmark on ${{ inputs.leg }}
     outputs:
       rejected: ${{ steps.cpu.outputs.rejected }}
@@ -50,7 +50,7 @@ jobs:
       BENCHMARK_FILTER: '<(simdjson_ondemand|jsonifier_generic)'
 
     steps:
-      - name: Reject non-target CPU runners (EPYC 9V45 for every avx512 leg, any Apple chip for neon)
+      - name: Reject non-target CPU runners (EPYC 9V45 for avx512-amd, Xeon 6975P-C on Linux and Xeon Platinum 8573C on Windows for avx512-intel, any Apple chip for neon)
         id: cpu
         shell: bash
         env:
@@ -59,19 +59,22 @@ jobs:
         run: |
           WANTED=false
           case "$LEG" in
-            avx512-gcc|avx512-clang)
+            avx512-*-msvc)
+              CPU=$(powershell -NoProfile -Command "(Get-CimInstance Win32_Processor | Select-Object -First 1).Name" | tr -d '\r' | sed 's/^ *//;s/ *$//')
+              ;;
+            avx512-*)
               CPU=$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2-)
               CPU=$(echo "$CPU" | sed 's/^ *//;s/ *$//')
-              [[ "$CPU" == *"AMD EPYC 9V45 96-Core Processor"* ]] && WANTED=true
-              ;;
-            avx512-msvc)
-              CPU=$(powershell -NoProfile -Command "(Get-CimInstance Win32_Processor | Select-Object -First 1).Name" | tr -d '\r' | sed 's/^ *//;s/ *$//')
-              [[ "$CPU" == *"AMD EPYC 9V45 96-Core Processor"* ]] && WANTED=true
               ;;
             neon-*)
               CPU=$(sysctl -n machdep.cpu.brand_string)
               WANTED=true
               ;;
+          esac
+          case "$LEG" in
+            avx512-amd-*) [[ "$CPU" == *"AMD EPYC 9V45 96-Core Processor"* ]] && WANTED=true ;;
+            avx512-intel-msvc) [[ "$CPU" == *"8573C"* ]] && WANTED=true ;;
+            avx512-intel-*) [[ "$CPU" == *"6975P-C"* ]] && WANTED=true ;;
           esac
           echo "CPU: $CPU"
           if [ "$WANTED" != "true" ]; then
@@ -84,7 +87,7 @@ jobs:
       - uses: actions/checkout@v6
 
       - name: Setup GCC (Linux)
-        if: inputs.leg == 'avx512-gcc'
+        if: startsWith(inputs.leg, 'avx512') && endsWith(inputs.leg, '-gcc')
         run: |
           apt-get -y update
           apt-get -y --no-install-recommends install cmake ninja-build git
@@ -92,7 +95,7 @@ jobs:
           echo "C_BIN=$(command -v gcc)" >> $GITHUB_ENV
 
       - name: Setup Clang (Linux)
-        if: inputs.leg == 'avx512-clang'
+        if: startsWith(inputs.leg, 'avx512') && endsWith(inputs.leg, '-clang')
         run: |
           set -euo pipefail
           CODENAME=$(lsb_release -cs)
@@ -107,11 +110,11 @@ jobs:
           echo "C_BIN=/usr/bin/clang-$DEV_VERSION" >> $GITHUB_ENV
 
       - name: Setup MSVC (Windows)
-        if: inputs.leg == 'avx512-msvc'
+        if: endsWith(inputs.leg, '-msvc')
         uses: ilammy/msvc-dev-cmd@v1
 
       - name: Select MSVC compilers (Windows)
-        if: inputs.leg == 'avx512-msvc'
+        if: endsWith(inputs.leg, '-msvc')
         shell: pwsh
         run: |
           "CXX_BIN=cl" >> $env:GITHUB_ENV
@@ -222,12 +225,15 @@ jobs:
             *) lscpu ;;
           esac | tee results/cpu.txt
           if [ "$CXX_BIN" = "cl" ]; then cl 2>&1 | head -n 1; else "$CXX_BIN" --version; fi | tee results/compiler.txt
-          ./build/benchmark/bench_ondemand \
-            --benchmark_filter="$BENCHMARK_FILTER" \
-            --benchmark_out=results/bench_ondemand.json \
-            --benchmark_out_format=json \
-            2>&1 | tee results/bench_ondemand.txt
-          grep -q 'jsonifier_generic' results/bench_ondemand.txt || { echo "::error::bench_ondemand ran without jsonifier_generic rows; the Jsonifier CMake block was skipped"; exit 1; }
+          for round in 1 2 3; do
+            mkdir -p results/$round
+            ./build/benchmark/bench_ondemand \
+              --benchmark_filter="$BENCHMARK_FILTER" \
+              --benchmark_out=results/$round/bench_ondemand.json \
+              --benchmark_out_format=json \
+              2>&1 | tee results/$round/bench_ondemand.txt
+          done
+          grep -q 'jsonifier_generic' results/3/bench_ondemand.txt || { echo "::error::bench_ondemand ran without jsonifier_generic rows; the Jsonifier CMake block was skipped"; exit 1; }
 
       - name: Upload results
         if: always() && steps.cpu.outcome != 'failure'
