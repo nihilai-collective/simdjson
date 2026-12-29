@@ -57,8 +57,7 @@ public:
   simdjson_warn_unused simdjson_inline error_code skip_child(token_position child_start) noexcept;
   /**
    * Moves from an array element to the next one, if the element is a scalar that was not read and
-   * a comma follows it. Otherwise, returns false: a scalar that was not read is then skipped, and
-   * any other element is left as it is.
+   * a comma follows it. Otherwise, returns false and does nothing.
    */
   simdjson_warn_unused simdjson_inline bool skip_scalar_element(token_position child_start) noexcept;
   /** Skips the value of the current field, if it was not read. */

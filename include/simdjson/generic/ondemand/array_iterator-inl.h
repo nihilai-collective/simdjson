@@ -102,9 +102,7 @@ simdjson_inline array_iterator &array_iterator::operator++() noexcept {
       element_start += 2;
       return *this;
     }
-    if (iter.json_iter().depth() > iter.depth()) {
-      if (( error = iter.json_iter().skip_element(element_start, iter.depth()) )) { return *this; }
-    }
+    if (( error = iter.json_iter().skip_element(element_start, iter.depth()) )) { return *this; }
   }
   if (( error = iter.has_next_element().error() )) { return *this; }
   element_start = iter.json_iter().position();
