@@ -134,6 +134,18 @@ static constexpr int8_t skip_depth_delta[256] = {
   0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
 };
 
+// For each structural character when skipping: 1 for [ and {, 255 for ] and }, 0 otherwise.
+static constexpr uint32_t skip_depth_sum[256] = {
+  0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+  0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+  0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,255,0,0,
+  0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,255,0,0,
+  0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+  0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+  0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+  0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+};
+
 // Class of the first token of a value: 0 for a scalar, 1 for an array or an object, 2 for a
 // token that cannot start a value.
 static constexpr uint8_t value_start_class[256] = {
@@ -189,12 +201,20 @@ simdjson_never_inline json_iterator::skip_result json_iterator::skip_tokens(cons
     // Read as unsigned bytes, the depth changes are 0, 1 and 255 = 256 - 1. The sum over four
     // tokens is thus 256 times the number of closing brackets, plus the net depth change. If
     // these closing brackets alone cannot reach the parent, no prefix of the four tokens can.
+    // The number of loads limits this loop, so each load takes two token positions. The order of
+    // the two halves, which depends on the endianness, does not change the sum.
     while (end - pos >= 4) {
-      const uint32_t sum = uint32_t(uint8_t(skip_depth_delta[json[pos[0]]])) + uint8_t(skip_depth_delta[json[pos[1]]])
-                         + uint8_t(skip_depth_delta[json[pos[2]]]) + uint8_t(skip_depth_delta[json[pos[3]]]);
-      const depth_t closing = depth_t((sum + 4) >> 8);
-      if (depth - closing <= parent_depth) { break; }
-      depth += depth_t(sum) - 256 * closing;
+      uint64_t two;
+      uint32_t sum = 0;
+      std::memcpy(&two, pos + 0, sizeof(two));
+      sum += skip_depth_sum[json[uint32_t(two)]];
+      sum += skip_depth_sum[json[uint32_t(two >> 32)]];
+      std::memcpy(&two, pos + 2, sizeof(two));
+      sum += skip_depth_sum[json[uint32_t(two)]];
+      sum += skip_depth_sum[json[uint32_t(two >> 32)]];
+      if (depth - depth_t((sum + 4) >> 8) <= parent_depth) { break; }
+      // The net depth change is the low byte of the sum, as a signed number.
+      depth += int8_t(uint8_t(sum));
       pos += 4;
     }
     // The end may be in the next four tokens: check them one at a time.
