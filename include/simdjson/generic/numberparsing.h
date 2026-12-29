@@ -650,7 +650,11 @@ simdjson_inline void parse_fraction_digits(const uint8_t *&p, uint64_t &i) {
     const uint64_t non_digits = mark_non_digits(val);
     if (non_digits != 0) {
       const size_t count = size_t(trailing_zeroes(non_digits)) / 8;
-      if (count != 0) {
+      if (count == 1) {
+        // Ratings and prices often have a single fraction digit.
+        i = i * 10 + uint64_t(*p - '0');
+        p++;
+      } else if (count != 0) {
         // Move the digits to the top; the zero bytes shifted in are leading zeros.
         i = i * POW10[count] + internal::parse_eight_digits_swar(val << (64 - 8 * count));
         p += count;
