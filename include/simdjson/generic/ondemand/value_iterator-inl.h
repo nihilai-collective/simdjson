@@ -1002,6 +1002,25 @@ simdjson_warn_unused simdjson_inline bool value_iterator::skip_scalar_element(to
   return true;
 }
 
+simdjson_warn_unused simdjson_inline error_code value_iterator::skip_element(token_position child_start) noexcept {
+  const token_position current = _json_iter->position();
+  if (!logger::LOG_ENABLED && _json_iter->depth() == depth() + 1) {
+    const uint8_t first = *_json_iter->peek(current);
+    // A single token is left: a scalar that was not read, or the end of a container that was.
+    if (current == child_start ? value_start_class[first] == 0 : first == '}' || first == ']') {
+      _json_iter->token.set_position(current + 1);
+      _json_iter->_depth = depth();
+      return SUCCESS;
+    }
+    // More values follow in a container that was read in part.
+    if (current != child_start && first == ',') {
+      _json_iter->token.set_position(current + 1);
+      return _json_iter->skip_rest(depth());
+    }
+  }
+  return _json_iter->skip_element(child_start, depth());
+}
+
 simdjson_warn_unused simdjson_inline error_code value_iterator::skip_field_child() noexcept {
   if (_json_iter->depth() <= depth()) { return SUCCESS; }
   if (_json_iter->depth() == depth() + 1 && *_json_iter->peek(-1) == ':') { return _json_iter->skip_value(depth()); }
