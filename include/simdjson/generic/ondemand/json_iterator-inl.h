@@ -328,9 +328,15 @@ simdjson_warn_unused simdjson_inline error_code json_iterator::skip_value(depth_
   return skip_rest(parent_depth);
 }
 
-// Not inlined: value_iterator::skip_element() handles the common cases, and this code would take
-// registers away from loops over arrays.
-simdjson_warn_unused simdjson_never_inline error_code json_iterator::skip_element(token_position child_start, depth_t parent_depth) noexcept {
+// Inlining this into loops over arrays saves instructions with GCC and Clang, but it makes these
+// loops slower with Visual Studio.
+simdjson_warn_unused
+#if SIMDJSON_REGULAR_VISUAL_STUDIO
+simdjson_never_inline
+#else
+simdjson_inline
+#endif
+error_code json_iterator::skip_element(token_position child_start, depth_t parent_depth) noexcept {
   if (position() == child_start) { return skip_value(parent_depth); }
   return skip_partial(parent_depth);
 }

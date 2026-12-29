@@ -60,8 +60,6 @@ public:
    * a comma follows it. Otherwise, returns false and does nothing.
    */
   simdjson_warn_unused simdjson_inline bool skip_scalar_element(token_position child_start) noexcept;
-  /** Skips the array element that starts at child_start and was not read, or was read in part. */
-  simdjson_warn_unused simdjson_inline error_code skip_element(token_position child_start) noexcept;
   /** Skips the value of the current field, if it was not read. */
   simdjson_warn_unused simdjson_inline error_code skip_field_child() noexcept;
   /** Skips the value of a field whose colon was just read. */
