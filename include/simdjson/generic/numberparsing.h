@@ -624,8 +624,8 @@ simdjson_inline bool is_digit(const uint8_t c) {
 }
 
 // Consumes a run of digits into i, eight at a time while eight are available,
-// then four, then one at a time. Overflow is deliberate: the caller counts the
-// digits and falls back when there are too many for a 64-bit mantissa.
+// then the remaining 0 to 7 at once. Overflow is deliberate: the caller counts
+// the digits and falls back when there are too many for a 64-bit mantissa.
 //
 // Long runs of digits are what a float-heavy document is made of: the fraction
 // of a binary64 printed to full precision is 15 to 17 digits, and reading those
@@ -636,15 +636,30 @@ SIMDJSON_NO_SANITIZE_UNDEFINED
 simdjson_inline void parse_fraction_digits(const uint8_t *&p, uint64_t &i) {
 #ifdef SIMDJSON_SWAR_NUMBER_PARSING
 #if SIMDJSON_SWAR_NUMBER_PARSING
-  while (is_made_of_eight_digits_fast(p)) {
+  // The multiplier for appending 0 to 7 digits to an accumulator.
+  static constexpr uint64_t POW10[8] = {
+      1, 10, 100, 1000, 10000, 100000, 1000000, 10000000};
+  // mark_non_digits() finds the first non-digit in an 8-byte word (up to 7
+  // bytes beyond the digits, which SIMDJSON_PADDING covers), so the remainder
+  // needs no per-digit loop. The 4 to 7 digit remainder is the common case
+  // once the blocks of eight are gone: 15 fraction digits leave 7, and 17
+  // leave 1 after two blocks.
+  uint64_t val;
+  std::memcpy(&val, p, 8);
+  for (;;) {
+    const uint64_t non_digits = mark_non_digits(val);
+    if (non_digits != 0) {
+      const size_t count = size_t(trailing_zeroes(non_digits)) / 8;
+      if (count != 0) {
+        // Move the digits to the top; the zero bytes shifted in are leading zeros.
+        i = i * POW10[count] + internal::parse_eight_digits_swar(val << (64 - 8 * count));
+        p += count;
+      }
+      return;
+    }
     i = i * 100000000 + parse_eight_digits_unrolled(p);
     p += 8;
-  }
-  // A 4 to 7 digit remainder is the common case once the blocks of eight are
-  // gone: 15 fraction digits leave 7, and 17 leave 1 after two blocks.
-  if (is_made_of_four_digits_fast(p)) {
-    i = i * 10000 + parse_four_digits_unrolled(p);
-    p += 4;
+    std::memcpy(&val, p, 8);
   }
 #endif // SIMDJSON_SWAR_NUMBER_PARSING
 #endif // #ifdef SIMDJSON_SWAR_NUMBER_PARSING
@@ -918,10 +933,9 @@ simdjson_warn_unused simdjson_inline error_code parse_number(const uint8_t *cons
   uint64_t i = 0;
   while (parse_digit(*p, i)) { p++; }
 
-  // If there were no digits, or if the integer starts with 0 and has more than one digit, it's an error.
   // Optimization note: size_t is expected to be unsigned.
   size_t digit_count = size_t(p - start_digits);
-  if (digit_count == 0 || ('0' == *start_digits && digit_count > 1)) {
+  if (digit_count == 0) {
 
 #if SIMDJSON_ENABLE_NAN_INF
     // By this point, we know that our input does not begin with a digit. We will attempt
@@ -936,6 +950,10 @@ simdjson_warn_unused simdjson_inline error_code parse_number(const uint8_t *cons
 
     return INVALID_NUMBER(src);
   }
+  // Leading zero must be solo before '.', 'e'/'E', or end of number.
+  if ('0' == *start_digits && digit_count > 1) {
+    return INVALID_NUMBER(src);
+  }
 
   //
   // Handle floats if there is a . or e (or both)
@@ -946,7 +964,7 @@ simdjson_warn_unused simdjson_inline error_code parse_number(const uint8_t *cons
     is_float = true;
     ++p;
     SIMDJSON_TRY( parse_decimal_after_separator(src, p, i, exponent) );
-    digit_count = int(p - start_digits); // used later to guard against overflows
+    digit_count = size_t(p - start_digits); // used later to guard against overflows
   }
   if (('e' == *p) || ('E' == *p)) {
     is_float = true;
@@ -1695,7 +1713,7 @@ simdjson_unused simdjson_inline simdjson_result<float> parse_float_in_string(con
 
 } // namespace numberparsing
 
-inline std::ostream& operator<<(std::ostream& out, number_type type) noexcept {
+inline std::ostream& operator<<(std::ostream& out, number_type type) {
     switch (type) {
         case number_type::signed_integer: out << "integer in [-9223372036854775808,9223372036854775808)"; break;
         case number_type::unsigned_integer: out << "unsigned integer in [9223372036854775808,18446744073709551616)"; break;

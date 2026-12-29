@@ -504,7 +504,7 @@ disable these checks on a best-effort basis but the C++ standard does not provid
 a direct way to check for a release build.
 
 
-Warnign: Mixing debug and release simdjson code is unsafe: you either build all your code
+Warning: Mixing debug and release simdjson code is unsafe: you either build all your code
 using simdjson in release mode or all of it in debug mode.
 
 Using the parsed JSON
@@ -588,7 +588,7 @@ support for users who avoid exceptions. See [the simdjson error handling documen
 
   If you know the type of the value, you can cast it right there, too! `for (double value : array) { ... }`.
 
-  You may also use explicit iterators: `for(auto i = array.begin(); i != array.end(); i++) {}`. You can check that an array is empty with the condition `auto i = array.begin(); if (i == array.end()) {...}`. You should derefence (`*i`) an iterator at most once before incrementing it (`i++`), when compiling in debug mode with development checks, we add asserts to help you identify such a mistake.
+  You may also use explicit iterators: `for(auto i = array.begin(); i != array.end(); i++) {}`. You can check that an array is empty with the condition `auto i = array.begin(); if (i == array.end()) {...}`. You should dereference (`*i`) an iterator at most once before incrementing it (`i++`), when compiling in debug mode with development checks, we add asserts to help you identify such a mistake.
 * **Object Iteration:** You can iterate through an object's fields, as well: `for (auto field : object) { ... }`.
   - `field.unescaped_key()` will get you the unescaped key string as a `std::string_view` instance. E.g., the JSON string `"\u00e1"` becomes the Unicode string `á`. Optionally,  you pass `true` as a parameter to the `unescaped_key` method if you want invalid escape sequences to be replaced by a default replacement character (e.g., `\ud800\ud801\ud811`): otherwise bad escape sequences lead to an immediate error.
   - `field.escaped_key()` will get you the key string as  as a `std::string_view` instance, but unlike `unescaped_key()`, the key is not processed, so no unescaping is done. E.g., the JSON string `"\u00e1"` becomes the Unicode string `\u00e1`. We expect that `escaped_key()` is faster than `field.unescaped_key()`.
@@ -1419,8 +1419,8 @@ before the failure are kept and no extra element is added. A `std::unique_ptr<T>
 `std::shared_ptr<T>` is left unchanged (so it stays null if it was null).
 If you never throw, mark your `tag_invoke` function `noexcept`: the `get<T>()` methods then
 remain `noexcept` for your type.
-The `extract_into` methods are always `noexcept`: an exception thrown from a `tag_invoke`
-function that they call ends the program with `std::terminate`.
+The `extract_into` methods are not `noexcept`: an exception thrown from a `tag_invoke`
+function that they call propagates to your `try`/`catch` block.
 
 Exceptions also propagate out of structs deserialized through static reflection (C++26):
 if a member's type has a throwing `tag_invoke`, `get<T>()` for the enclosing struct is
@@ -1688,14 +1688,11 @@ annotation applies. Without such an annotation, a missing key fails with
 its members from the object, and each of its members can also be requested by
 its JSON key.
 
-`extract_into` is `noexcept`. The `deserialize` function of a `with<Adapter>`
-annotation and a `default_from` factory used by `extract_into` must be
-`noexcept`, or compilation fails. This includes the annotations of the
-structures nested in a requested member. A custom `tag_invoke` deserializer (see
-[Use `tag_invoke` for custom types](#2-use-tag_invoke-for-custom-types-c20)) is not
-checked: if one that `extract_into` calls throws, the program ends with
-`std::terminate`. Report errors from such a function with an error code, and
-mark it `noexcept`.
+`extract_into` is not `noexcept`: an exception thrown by a function that it
+calls (the `deserialize` function of a `with<Adapter>` annotation, a
+`default_from` factory, or a custom `tag_invoke` deserializer, see
+[Use `tag_invoke` for custom types](#2-use-tag_invoke-for-custom-types-c20))
+propagates to the caller.
 
 
 
@@ -2030,6 +2027,12 @@ for(auto val : parsed.array()) {
 The same holds for an `ondemand::array`, `ondemand::object` or `ondemand::value`
 obtained with `get()`, `result()`, `optional()` or a conversion: reading one from
 the temporary `simdjson::from(json)` does not compile.
+
+Reading an `std::string_view` from the temporary `simdjson::from(json)` does not compile
+either: the string is stored in a parser that the next call to `simdjson::from` reuses.
+Use `std::string` instead. The same problem arises with a type that contains `std::string_view`
+instances (e.g., `std::vector<std::string_view>`), but it is not detected: do not use such
+types with `simdjson::from(json)`.
 
 Standard STL types are supported:
 
