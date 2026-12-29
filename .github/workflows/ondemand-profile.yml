@@ -1,0 +1,147 @@
+name: On-Demand Profile
+run-name: profile attempt ${{ inputs.attempt }}, ${{ inputs.candidate }} vs ${{ inputs.baseline }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      candidate:
+        description: 'Commit of this fork to profile'
+        required: true
+      baseline:
+        description: 'Commit of this fork to profile next to it'
+        required: true
+      attempt:
+        description: 'Attempt number'
+        required: false
+        default: '1'
+
+permissions:
+  contents: read
+
+jobs:
+  profile:
+    runs-on: ubuntu-latest
+    name: Profile on the Xeon 6975P-C
+    timeout-minutes: 60
+    outputs:
+      rejected: ${{ steps.cpu.outputs.rejected }}
+
+    steps:
+      - name: Reject runners without the wanted CPU
+        id: cpu
+        shell: bash
+        run: |
+          CPU=$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | sed 's/([Rr])//g;s/^ *//;s/ *$//')
+          echo "CPU: $CPU"
+          shopt -s nocasematch
+          if [[ "$CPU" != *"Xeon 6975P-C"* ]]; then
+            echo "rejected=true" >> "$GITHUB_OUTPUT"
+            echo "Landed on $CPU, aborting so the profile reruns on a different runner." >&2
+            exit 1
+          fi
+          echo "rejected=false" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Clang 24 and perf
+        shell: bash
+        run: |
+          set -euo pipefail
+          CODENAME=$(lsb_release -cs)
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/llvm.asc >/dev/null
+          for SUITE in "llvm-toolchain-$CODENAME" "llvm-toolchain-$CODENAME-24"; do
+            if curl -fsI "https://apt.llvm.org/$CODENAME/dists/$SUITE/Release" >/dev/null; then
+              echo "deb https://apt.llvm.org/$CODENAME/ $SUITE main" | sudo tee -a /etc/apt/sources.list.d/llvm-snapshot.list
+            fi
+          done
+          sudo apt-get update
+          sudo apt-get install -y clang-24 lld-24 ninja-build linux-tools-common "linux-tools-$(uname -r)"
+          sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
+          perf --version
+
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.baseline }}
+          path: baseline
+
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.candidate }}
+          path: candidate
+
+      - name: Build both trees
+        shell: bash
+        run: |
+          set -euo pipefail
+          export CXXFLAGS='-march=native -gline-tables-only'
+          for TREE in baseline candidate; do
+            cmake -S $TREE -B build-$TREE -G Ninja \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_CXX_COMPILER=/usr/bin/clang++-24 \
+              -DCMAKE_C_COMPILER=/usr/bin/clang-24 \
+              -DCMAKE_EXE_LINKER_FLAGS=-no-pie \
+              -DSIMDJSON_DEVELOPER_MODE=ON \
+              -DSIMDJSON_COMPETITION=OFF \
+              -DBUILD_SHARED_LIBS=OFF
+            cmake --build build-$TREE --target bench_ondemand
+          done
+
+      - name: Profile every test
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p results
+          lscpu > results/cpu.txt
+          EVENT=cpu-clock
+          for TRY in cycles:pp cycles; do
+            if perf stat -e "$TRY" true 2>&1 | grep -q 'not supported\|not counted'; then continue; fi
+            if perf record -q -e "$TRY" -o /tmp/try.data -- true 2>/dev/null; then EVENT=$TRY; break; fi
+          done
+          echo "event $EVENT" | tee results/event.txt
+          FILTER='<simdjson_ondemand(>|_[a-z_]+>|<UNTHREADED>>)'
+          perf stat -e cycles,instructions,branches,branch-misses,L1-dcache-load-misses -o results/stat.txt -- \
+            taskset -c 1 ./build-candidate/benchmark/bench_ondemand --benchmark_filter="$FILTER" --benchmark_min_time=0.1s > /dev/null 2>&1 || true
+          cat results/stat.txt || true
+          for TREE in baseline candidate; do
+            cp build-$TREE/benchmark/bench_ondemand results/bench-$TREE
+            ./build-$TREE/benchmark/bench_ondemand --benchmark_list_tests --benchmark_filter="$FILTER" 2>/dev/null | grep '<' > tests.txt
+            N=0
+            while read -r TEST; do
+              N=$((N + 1))
+              PATTERN=$(printf '%s' "$TEST" | sed 's/[][().*+?^$|{}\\]/\\&/g')
+              perf record -q -F 4000 -e "$EVENT" -o /tmp/p.data -- \
+                taskset -c 1 ./build-$TREE/benchmark/bench_ondemand --benchmark_filter="^$PATTERN\$" --benchmark_min_time=3s \
+                > results/$TREE-$N.txt 2>&1 < /dev/null
+              echo "$TEST" > results/$TREE-$N.name
+              perf script -i /tmp/p.data -F ip,sym,dso 2>/dev/null | gzip > results/$TREE-$N.samples.gz
+              echo "$TREE $TEST: $(zcat results/$TREE-$N.samples.gz | wc -l) samples"
+            done < tests.txt
+          done
+
+      - name: Upload the profile
+        if: always() && steps.cpu.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ondemand-profile
+          path: results/
+
+  Relaunch:
+    runs-on: ubuntu-latest
+    needs: profile
+    if: always() && needs.profile.outputs.rejected == 'true' && fromJSON(inputs.attempt) < 100
+    permissions:
+      actions: write
+      contents: read
+
+    steps:
+      - name: Dispatch the profile again on a fresh runner
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ATTEMPT: ${{ inputs.attempt }}
+          CANDIDATE: ${{ inputs.candidate }}
+          BASELINE: ${{ inputs.baseline }}
+        run: >-
+          gh workflow run ondemand-profile.yml
+          --repo "$GITHUB_REPOSITORY"
+          --ref "$GITHUB_REF_NAME"
+          -f attempt=$(( ATTEMPT + 1 ))
+          -f candidate="$CANDIDATE"
+          -f baseline="$BASELINE"
