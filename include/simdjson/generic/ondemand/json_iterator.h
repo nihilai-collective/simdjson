@@ -64,11 +64,6 @@ protected:
   bool _allow_incomplete_json{false};
 #endif
 
-  struct skip_result {
-    token_position position;
-    depth_t depth;
-  };
-
 public:
   simdjson_inline json_iterator() noexcept {}
   simdjson_inline json_iterator(json_iterator &&other) noexcept;
@@ -95,10 +90,10 @@ public:
   /** Skips the tokens of a container that was entered until the depth returns to parent_depth. */
   simdjson_warn_unused simdjson_inline error_code skip_rest(depth_t parent_depth) noexcept;
   /**
-   * Skip tokens from pos until the depth is parent_depth or less, or until end. Returns the
-   * position after the last token skipped and the depth there.
+   * Skip tokens until the depth is parent_depth or less, or until the end. Returns whether the
+   * depth was reached.
    */
-  static skip_result skip_tokens(const uint8_t *json, token_position pos, token_position end, depth_t parent_depth, depth_t depth) noexcept;
+  bool skip_tokens(depth_t parent_depth) noexcept;
   /** Tells whether the token just consumed cannot follow the token before it. */
   simdjson_inline bool out_of_place(uint8_t current) const noexcept;
   simdjson_inline error_code out_of_place_error() noexcept;
