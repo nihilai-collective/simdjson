@@ -181,26 +181,8 @@ simdjson_never_inline token_position json_iterator::skip_tokens(const uint8_t *j
   // is hard to predict, so a switch mispredicts often.
   depth_t current = depth;
   while (pos < end) {
-    // Read as unsigned bytes, the depth changes are 0, 1 and 255 = 256 - 1. The sum over four
-    // tokens is thus 256 times the number of closing brackets, plus the net depth change. If
-    // these closing brackets alone cannot reach the parent, no prefix of the four tokens can.
-    while (end - pos >= 4) {
-      const uint32_t sum = uint32_t(uint8_t(skip_depth_delta[json[pos[0]]])) + uint8_t(skip_depth_delta[json[pos[1]]])
-                         + uint8_t(skip_depth_delta[json[pos[2]]]) + uint8_t(skip_depth_delta[json[pos[3]]]);
-      const depth_t closing = depth_t((sum + 4) >> 8);
-      if (current - closing <= parent_depth) { break; }
-      current += depth_t(sum) - 256 * closing;
-      pos += 4;
-    }
-    // The end may be in the next four tokens: check them one at a time.
-    const token_position stop = end - pos >= 4 ? pos + 4 : end;
-    while (pos < stop) {
-      current += skip_depth_delta[json[*pos++]];
-      if (current <= parent_depth) {
-        depth = current;
-        return pos;
-      }
-    }
+    current += skip_depth_delta[json[*pos++]];
+    if (current <= parent_depth) { break; }
   }
   depth = current;
   return pos;
