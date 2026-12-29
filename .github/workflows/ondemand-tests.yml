@@ -1,0 +1,139 @@
+name: On-Demand Tests
+run-name: tests attempt ${{ inputs.attempt }}, ${{ inputs.candidate }} vs ${{ inputs.baseline }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      candidate:
+        description: 'Commit of this fork to test'
+        required: true
+      baseline:
+        description: 'Commit of this fork to compare against'
+        required: true
+      attempt:
+        description: 'Attempt number'
+        required: false
+        default: '1'
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    name: Test on the Xeon 6975P-C
+    timeout-minutes: 120
+    outputs:
+      rejected: ${{ steps.cpu.outputs.rejected }}
+
+    steps:
+      - name: Reject runners without the wanted CPU
+        id: cpu
+        shell: bash
+        run: |
+          CPU=$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | sed 's/([Rr])//g;s/^ *//;s/ *$//')
+          echo "CPU: $CPU"
+          shopt -s nocasematch
+          if [[ "$CPU" != *"Xeon 6975P-C"* ]]; then
+            echo "rejected=true" >> "$GITHUB_OUTPUT"
+            echo "Landed on $CPU, aborting so the tests rerun on a different runner." >&2
+            exit 1
+          fi
+          echo "rejected=false" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Clang 24
+        shell: bash
+        run: |
+          set -euo pipefail
+          CODENAME=$(lsb_release -cs)
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/llvm.asc >/dev/null
+          for SUITE in "llvm-toolchain-$CODENAME" "llvm-toolchain-$CODENAME-24"; do
+            if curl -fsI "https://apt.llvm.org/$CODENAME/dists/$SUITE/Release" >/dev/null; then
+              echo "deb https://apt.llvm.org/$CODENAME/ $SUITE main" | sudo tee -a /etc/apt/sources.list.d/llvm-snapshot.list
+            fi
+          done
+          sudo apt-get update
+          sudo apt-get install -y clang-24 lld-24 ninja-build
+
+      - uses: actions/checkout@v6
+        with:
+          path: harness
+
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.baseline }}
+          path: baseline
+
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.candidate }}
+          path: candidate
+
+      - name: Fuzz stage 1 against the AVX2 kernel
+        shell: bash
+        run: |
+          set -euo pipefail
+          FLAGS='-std=c++17 -Icandidate/include -Icandidate/src harness/.github/ondemand/stage1_fuzz.cpp'
+          clang++-24 -O3 $FLAGS -o stage1-fuzz &
+          clang++-24 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined $FLAGS -o stage1-fuzz-san &
+          wait
+          PIDS=''
+          for SEED in 1 2 3; do ./stage1-fuzz icelake 4000000 $SEED & PIDS="$PIDS $!"; done
+          ./stage1-fuzz-san icelake 400000 4 & PIDS="$PIDS $!"
+          for PID in $PIDS; do wait $PID; done
+
+      - name: Fuzz On-Demand against the baseline
+        shell: bash
+        run: |
+          set -euo pipefail
+          for TREE in baseline candidate; do
+            clang++-24 -O2 -march=native -std=c++17 -I$TREE/include -I$TREE/src harness/.github/ondemand/walk_fuzz.cpp -o walk-fuzz-$TREE &
+          done
+          wait
+          ./walk-fuzz-baseline | tee baseline.txt
+          ./walk-fuzz-candidate | tee candidate.txt
+          cmp baseline.txt candidate.txt
+
+      - name: Build and run the tests with development checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          export CXXFLAGS='-march=native'
+          cmake -S candidate -B build-debug -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_COMPILER=clang++-24 -DCMAKE_C_COMPILER=clang-24 \
+            -DSIMDJSON_DEVELOPER_MODE=ON -DSIMDJSON_DEVELOPMENT_CHECKS=ON -DSIMDJSON_COMPETITION=OFF
+          cmake --build build-debug
+          ctest --test-dir build-debug --output-on-failure -j"$(nproc)"
+
+      - name: Build and run the tests in Release
+        if: always() && steps.cpu.outcome == 'success'
+        shell: bash
+        run: |
+          set -euo pipefail
+          export CXXFLAGS='-march=native'
+          cmake -S candidate -B build-release -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=clang++-24 -DCMAKE_C_COMPILER=clang-24 \
+            -DSIMDJSON_DEVELOPER_MODE=ON -DSIMDJSON_COMPETITION=OFF
+          cmake --build build-release
+          ctest --test-dir build-release --output-on-failure -j"$(nproc)"
+
+  Relaunch:
+    runs-on: ubuntu-latest
+    needs: tests
+    if: always() && needs.tests.outputs.rejected == 'true' && fromJSON(inputs.attempt) < 100
+    permissions:
+      actions: write
+      contents: read
+
+    steps:
+      - name: Dispatch the tests again on a fresh runner
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ATTEMPT: ${{ inputs.attempt }}
+          CANDIDATE: ${{ inputs.candidate }}
+          BASELINE: ${{ inputs.baseline }}
+        run: >-
+          gh workflow run ondemand-tests.yml
+          --repo "$GITHUB_REPOSITORY"
+          --ref "$GITHUB_REF_NAME"
+          -f attempt=$(( ATTEMPT + 1 ))
+          -f candidate="$CANDIDATE"
+          -f baseline="$BASELINE"
