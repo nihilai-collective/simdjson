@@ -367,9 +367,11 @@ namespace simd {
       return this->chunks[0] == other.chunks[0];
     }
 
+    // The bound m must be at most 0x7F: a byte is above it exactly when adding 0x7F - m, with
+    // saturation, sets the high bit. On Intel, a comparison into a mask only runs on port 5, the
+    // bottleneck of stage 1, while reading the high bits runs on port 0.
     simdjson_inline uint64_t lteq(const T m) const {
-      const simd8<T> mask = simd8<T>::splat(m);
-      return this->chunks[0] <= mask;
+      return ~uint64_t(_mm512_movepi8_mask(_mm512_adds_epu8(this->chunks[0], _mm512_set1_epi8(char(0x7F - m)))));
     }
   }; // struct simd8x64<T>
 
