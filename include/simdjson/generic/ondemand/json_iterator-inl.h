@@ -328,6 +328,13 @@ simdjson_warn_unused simdjson_inline error_code json_iterator::skip_value(depth_
   return skip_rest(parent_depth);
 }
 
+// Not inlined: loops over arrays mostly read their elements, or step over scalars, and this code
+// would take registers away from them.
+simdjson_warn_unused simdjson_never_inline error_code json_iterator::skip_element(token_position child_start, depth_t parent_depth) noexcept {
+  if (position() == child_start) { return skip_value(parent_depth); }
+  return skip_partial(parent_depth);
+}
+
 simdjson_warn_unused simdjson_inline error_code json_iterator::skip_partial(depth_t parent_depth) noexcept {
   if (depth() <= parent_depth) { return SUCCESS; }
   if (depth() != parent_depth + 1) { return skip_child(parent_depth); }

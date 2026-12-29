@@ -88,6 +88,10 @@ public:
    * start of the child.
    */
   simdjson_warn_unused simdjson_inline error_code skip_partial(depth_t parent_depth) noexcept;
+  /**
+   * Skips an array element that starts at child_start and that was not read, or was read in part.
+   */
+  simdjson_warn_unused error_code skip_element(token_position child_start, depth_t parent_depth) noexcept;
   /** Skips the tokens of a container that was entered until the depth returns to parent_depth. */
   simdjson_warn_unused simdjson_inline error_code skip_rest(depth_t parent_depth) noexcept;
   /**
