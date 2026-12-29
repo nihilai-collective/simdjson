@@ -176,20 +176,14 @@ simdjson_never_inline bool json_iterator::string_is_key(const uint8_t *json, tok
   return true;
 }
 
-simdjson_never_inline bool json_iterator::skip_tokens(depth_t parent_depth) noexcept {
-  // Keep the position and the depth in locals: the byte loads are char loads that may alias
-  // token._position and _depth, which would force a store of both on every token.
-  const uint8_t *const json = token.buf;
-  const token_position end = end_position();
-  token_position pos = token.position();
-  depth_t depth = _depth;
+simdjson_never_inline json_iterator::skip_result json_iterator::skip_tokens(const uint8_t *json, token_position pos, token_position end, depth_t parent_depth, depth_t depth) noexcept {
   // Look up the depth change of each token in a table instead of branching on it: the next byte
   // is hard to predict, so a switch mispredicts often.
   // Most containers are short: take the first tokens one at a time.
   const token_position short_end = end - pos >= 16 ? pos + 16 : end;
   while (pos < short_end) {
     depth += skip_depth_delta[json[*pos++]];
-    if (depth <= parent_depth) { token.set_position(pos); _depth = depth; return true; }
+    if (depth <= parent_depth) { return {pos, depth}; }
   }
   while (pos < end) {
     // Read as unsigned bytes, the depth changes are 0, 1 and 255 = 256 - 1. The sum over four
@@ -207,12 +201,10 @@ simdjson_never_inline bool json_iterator::skip_tokens(depth_t parent_depth) noex
     const token_position stop = end - pos >= 4 ? pos + 4 : end;
     while (pos < stop) {
       depth += skip_depth_delta[json[*pos++]];
-      if (depth <= parent_depth) { token.set_position(pos); _depth = depth; return true; }
+      if (depth <= parent_depth) { return {pos, depth}; }
     }
   }
-  token.set_position(pos);
-  _depth = depth;
-  return depth <= parent_depth;
+  return {pos, depth};
 }
 
 // GCC 7 warns when the first line of this function is inlined away into oblivion due to the caller
@@ -224,10 +216,15 @@ simdjson_warn_unused simdjson_inline error_code json_iterator::skip_rest(depth_t
   // Now that we've considered the first value, we only increment/decrement for arrays/objects.
   //
   // Without logging, a function that is not inlined does the work: several callers are inlined
-  // for each field lookup, and copies of the loop would bloat them. It reads and writes this iterator
-  // itself, so that a call needs few registers.
+  // for each field lookup, and copies of the loop would bloat them. It takes the position and the
+  // depth as locals because its byte loads are char loads that may alias token._position and
+  // _depth, which would force a store of both on every token. It returns them by value so that
+  // they can come back in registers.
   if (!logger::LOG_ENABLED) {
-    if (simdjson_likely(skip_tokens(parent_depth))) { return SUCCESS; }
+    const skip_result result = skip_tokens(token.buf, token.position(), end_position(), parent_depth, _depth);
+    token.set_position(result.position);
+    _depth = result.depth;
+    if (simdjson_likely(result.depth <= parent_depth)) { return SUCCESS; }
     return report_error(INCOMPLETE_ARRAY_OR_OBJECT, "not enough close braces");
   }
 
