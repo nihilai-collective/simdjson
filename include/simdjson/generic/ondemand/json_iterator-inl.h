@@ -180,15 +180,6 @@ simdjson_never_inline token_position json_iterator::skip_tokens(const uint8_t *j
   // Look up the depth change of each token in a table instead of branching on it: the next byte
   // is hard to predict, so a switch mispredicts often.
   depth_t current = depth;
-  // Most containers are short: take the first tokens one at a time.
-  const token_position short_end = end - pos >= 16 ? pos + 16 : end;
-  while (pos < short_end) {
-    current += skip_depth_delta[json[*pos++]];
-    if (current <= parent_depth) {
-      depth = current;
-      return pos;
-    }
-  }
   while (pos < end) {
     // Read as unsigned bytes, the depth changes are 0, 1 and 255 = 256 - 1. The sum over four
     // tokens is thus 256 times the number of closing brackets, plus the net depth change. If
@@ -223,13 +214,28 @@ SIMDJSON_DISABLE_STRICT_OVERFLOW_WARNING
 simdjson_warn_unused simdjson_inline error_code json_iterator::skip_rest(depth_t parent_depth) noexcept {
   // Now that we've considered the first value, we only increment/decrement for arrays/objects.
   //
-  // Without logging, a function that is not inlined does the work: several callers are inlined
-  // for each field lookup, and copies of the loop would bloat them. It takes the position and the
-  // depth as locals because its byte loads are char loads that may alias token._position and
-  // _depth, which would force a store of both on every token.
+  // Without logging, look up the depth change of each token in a table instead of branching
+  // on it: the next byte is hard to predict, so a switch mispredicts often. The loop also keeps
+  // the position and depth in locals, because the byte loads are char loads that may alias
+  // token._position and _depth, which would force a store of both on every token.
+  //
+  // Most containers are short. The long ones go to a function that is not inlined, since several
+  // callers of this one are inlined for each field lookup.
   if (!logger::LOG_ENABLED) {
     depth_t depth = _depth;
-    const token_position pos = skip_tokens(token.buf, token.position(), end_position(), parent_depth, depth);
+    token_position pos = token.position();
+    const token_position end = end_position();
+    const uint8_t *const json = token.buf;
+    const token_position short_end = end - pos >= 16 ? pos + 16 : end;
+    while (pos < short_end) {
+      depth += skip_depth_delta[json[*pos++]];
+      if (depth <= parent_depth) {
+        token.set_position(pos);
+        _depth = depth;
+        return SUCCESS;
+      }
+    }
+    pos = skip_tokens(json, pos, end, parent_depth, depth);
     token.set_position(pos);
     _depth = depth;
     if (simdjson_likely(depth <= parent_depth)) { return SUCCESS; }
