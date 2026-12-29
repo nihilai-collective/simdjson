@@ -141,17 +141,9 @@ namespace {
 
 using namespace simd;
 
-// Same result as ~in.lteq(0x1F). The rounded average (x + 0xDF + 1) / 2 has its high bit set exactly
-// when x is at least 0x20. On Intel, a comparison into a mask only runs on port 5, while the average
-// and reading the high bits run on port 0. Compilers turn a saturated addition, or an inverted
-// result, back into a comparison.
-simdjson_inline uint64_t not_control(const simd::simd8x64<uint8_t>& in) {
-  return _mm512_movepi8_mask(_mm512_avg_epu8(in.chunks[0], _mm512_set1_epi8(char(0xDF))));
-}
-
 // This identifies structural characters (comma, colon, braces, brackets),
 // and ASCII white-space ('\r','\n','\t',' ').
-simdjson_inline json_character_block classify_any(const simd::simd8x64<uint8_t>& in) {
+simdjson_inline json_character_block json_character_block::classify(const simd::simd8x64<uint8_t>& in) {
   // These lookups rely on the fact that anything < 127 will match the lower 4 bits, which is why
   // we can't use the generic lookup_16.
   const auto whitespace_table = simd8<uint8_t>::repeat_16(' ', 100, 100, 100, 17, 100, 113, 2, 100, '\t', '\n', 112, 100, '\r', 100, 100);
@@ -199,33 +191,6 @@ simdjson_inline json_character_block classify_any(const simd::simd8x64<uint8_t>&
   });
 
   return { whitespace, op };
-}
-
-// Same result as classify_any() with one lookup and one comparison, which compete for port 5 on
-// Intel processors, instead of two of each.
-//
-// The four white-space characters and the six operators differ in their low 6 bits. The table maps
-// these bits to the character that has them, or to a value with other low bits: a byte is one of the
-// ten characters if and only if it is equal to its table entry. The operators are above ' '.
-//
-// classify_any() also takes <FF> and <SUB> for operators. A block with a control character that is
-// not white space goes there, so that invalid documents get the same structural indexes.
-simdjson_inline json_character_block json_character_block::classify(const simd::simd8x64<uint8_t>& in) {
-  const __m512i table = _mm512_set_epi8(
-    char(190), char(191), 125, char(189), 123, 58, char(184), char(185),
-    char(182), char(183), char(180), char(181), char(178), char(179), char(176), char(177),
-    char(174), char(175), char(172), 44, char(170), char(171), char(168), char(169),
-    char(166), char(167), char(164), char(165), char(162), char(163), char(160), 32,
-    char(158), char(159), 93, char(157), 91, char(155), char(152), char(153),
-    char(150), char(151), char(148), char(149), char(146), char(147), char(144), char(145),
-    char(142), char(143), 13, char(141), char(138), 10, 9, char(137),
-    char(134), char(135), char(132), char(133), char(130), char(131), char(128), char(129)
-  );
-  const uint64_t found = _mm512_cmpeq_epi8_mask(_mm512_permutexvar_epi8(in.chunks[0], table), in.chunks[0]);
-  if (simdjson_unlikely(~(not_control(in) | found))) { return classify_any(in); }
-  // The rounded average with 0xDE has its high bit set for the bytes above ' '.
-  const uint64_t above_space = _mm512_movepi8_mask(_mm512_avg_epu8(in.chunks[0], _mm512_set1_epi8(char(0xDE))));
-  return { found & ~above_space, found & above_space };
 }
 
 simdjson_inline bool is_ascii(const simd8x64<uint8_t>& input) {
@@ -303,6 +268,14 @@ simdjson_inline __m512i positions_64_to_127() {
 
 simdjson_inline void bit_indexer::write(uint32_t idx, uint64_t bits) {
   this->tail = write_positions(this->tail, bits, positions_0_to_63(), _mm512_set1_epi32(idx));
+}
+
+// Same result as ~in.lteq(0x1F). The rounded average (x + 0xDF + 1) / 2 has its high bit set exactly
+// when x is at least 0x20. On Intel, a comparison into a mask only runs on port 5, while the average
+// and reading the high bits run on port 0. Compilers turn a saturated addition, or an inverted
+// result, back into a comparison.
+simdjson_inline uint64_t not_control(const simd::simd8x64<uint8_t>& in) {
+  return _mm512_movepi8_mask(_mm512_avg_epu8(in.chunks[0], _mm512_set1_epi8(char(0xDF))));
 }
 
 // Same result as calling next() on both blocks. The two blocks share one UTF-8 test when they are
