@@ -90,6 +90,7 @@ jobs:
           esac
           CPU=$(echo "$CPU" | tr -d '\r' | sed 's/([Rr])//g;s/^ *//;s/ *$//')
           echo "CPU: $CPU"
+          shopt -s nocasematch
           if [[ "$CPU" != *"$EXPECTED"* ]]; then
             echo "rejected=true" >> "$GITHUB_OUTPUT"
             echo "Landed on $CPU instead of $EXPECTED on attempt $ATTEMPT, aborting so this leg reruns on a different runner." >&2
