@@ -11,6 +11,7 @@
 // defining SIMDJSON_GENERIC_JSON_STRUCTURAL_INDEXER_CUSTOM_BIT_INDEXER allows us to provide our own bit_indexer::write
 #define SIMDJSON_GENERIC_JSON_STRUCTURAL_INDEXER_CUSTOM_BIT_INDEXER
 #define SIMDJSON_GENERIC_STAGE1_CUSTOM_UTF8_CHECKER
+#define SIMDJSON_GENERIC_STAGE1_CUSTOM_STEP_128
 
 #include <simdjson/icelake/begin.h>
 #include <generic/amalgamated.h>
@@ -62,6 +63,16 @@ struct utf8_checker {
     this->check_non_ascii_input(input);
   }
 
+  // Same result as check_next_input() on each input, with a single test when both are ASCII.
+  simdjson_inline void check_next_inputs(const simd::simd8x64<uint8_t>& first, const simd::simd8x64<uint8_t>& second) {
+    if (simdjson_likely((_mm512_movepi8_mask(first.chunks[0]) | _mm512_movepi8_mask(second.chunks[0])) == 0)) {
+      this->check_ascii_input();
+      return;
+    }
+    this->check_next_input(first);
+    this->check_next_input(second);
+  }
+
   simdjson_inline void check_non_ascii_input(const simd::simd8x64<uint8_t>& input) {
     const __m512i bytes = input.chunks[0];
     const simd::simd8<uint8_t> in(bytes);
@@ -103,6 +114,7 @@ struct utf8_checker {
 
 #undef SIMDJSON_GENERIC_JSON_STRUCTURAL_INDEXER_CUSTOM_BIT_INDEXER
 #undef SIMDJSON_GENERIC_STAGE1_CUSTOM_UTF8_CHECKER
+#undef SIMDJSON_GENERIC_STAGE1_CUSTOM_STEP_128
 
 //
 // Stage 1
@@ -208,20 +220,14 @@ simdjson_inline simd8<uint8_t> must_be_2_3_continuation(const simd8<uint8_t> pre
 // as a workaround, we disable warnings within the following function.
 SIMDJSON_PUSH_DISABLE_ALL_WARNINGS
 namespace simdjson { namespace icelake { namespace { namespace stage1 {
-simdjson_inline void bit_indexer::write(uint32_t idx, uint64_t bits) {
+// Writes start_index plus each byte of positions whose bit is set in bits. Returns the new tail.
+simdjson_inline uint32_t *write_positions(uint32_t *dst, uint64_t bits, __m512i positions, __m512i start_index) {
     // In some instances, the next branch is expensive because it is mispredicted.
     // Unfortunately, in other cases,
     // it helps tremendously.
-    if (bits == 0) { return; }
-    uint32_t *dst = this->tail;
+    if (bits == 0) { return dst; }
 
-    const __m512i indexes = _mm512_maskz_compress_epi8(bits, _mm512_set_epi32(
-      0x3f3e3d3c, 0x3b3a3938, 0x37363534, 0x33323130,
-      0x2f2e2d2c, 0x2b2a2928, 0x27262524, 0x23222120,
-      0x1f1e1d1c, 0x1b1a1918, 0x17161514, 0x13121110,
-      0x0f0e0d0c, 0x0b0a0908, 0x07060504, 0x03020100
-    ));
-    const __m512i start_index = _mm512_set1_epi32(idx);
+    const __m512i indexes = _mm512_maskz_compress_epi8(bits, positions);
 
     const auto count = count_ones(bits);
     __m512i t0 = _mm512_cvtepu8_epi32(_mm512_castsi512_si128(indexes));
@@ -239,7 +245,62 @@ simdjson_inline void bit_indexer::write(uint32_t idx, uint64_t bits) {
         }
       }
     }
-    this->tail = dst + count;
+    return dst + count;
+}
+
+simdjson_inline __m512i positions_0_to_63() {
+  return _mm512_set_epi32(
+    0x3f3e3d3c, 0x3b3a3938, 0x37363534, 0x33323130,
+    0x2f2e2d2c, 0x2b2a2928, 0x27262524, 0x23222120,
+    0x1f1e1d1c, 0x1b1a1918, 0x17161514, 0x13121110,
+    0x0f0e0d0c, 0x0b0a0908, 0x07060504, 0x03020100
+  );
+}
+
+simdjson_inline __m512i positions_64_to_127() {
+  return _mm512_set_epi32(
+    0x7f7e7d7c, 0x7b7a7978, 0x77767574, 0x73727170,
+    0x6f6e6d6c, 0x6b6a6968, 0x67666564, 0x63626160,
+    0x5f5e5d5c, 0x5b5a5958, 0x57565554, 0x53525150,
+    0x4f4e4d4c, 0x4b4a4948, 0x47464544, 0x43424140
+  );
+}
+
+simdjson_inline void bit_indexer::write(uint32_t idx, uint64_t bits) {
+  this->tail = write_positions(this->tail, bits, positions_0_to_63(), _mm512_set1_epi32(idx));
+}
+
+// Same result as ~in.lteq(0x1F). The rounded average (x + 0xDF + 1) / 2 has its high bit set exactly
+// when x is at least 0x20. On Intel, a comparison into a mask only runs on port 5, while the average
+// and reading the high bits run on port 0. Compilers turn a saturated addition, or an inverted
+// result, back into a comparison.
+simdjson_inline uint64_t not_control(const simd::simd8x64<uint8_t>& in) {
+  return _mm512_movepi8_mask(_mm512_avg_epu8(in.chunks[0], _mm512_set1_epi8(char(0xDF))));
+}
+
+// Same result as calling next() on both blocks. The two blocks share one UTF-8 test when they are
+// ASCII, and one broadcast of the index: on Intel, port 5 is the bottleneck of this loop, and a
+// broadcast from a general-purpose register runs there.
+template<>
+simdjson_inline void json_structural_indexer::step<128>(const uint8_t *block, buf_block_reader<128> &reader) noexcept {
+  const simd::simd8x64<uint8_t> in_1(block);
+  const simd::simd8x64<uint8_t> in_2(block+64);
+  const json_block block_1 = scanner.next(in_1);
+  const json_block block_2 = scanner.next(in_2);
+#if SIMDJSON_UTF8VALIDATION
+  checker.check_next_inputs(in_1, in_2);
+#endif
+  // The structurals of the last block of the previous step are still to be written.
+  const uint64_t structurals_1 = block_1.structural_start();
+  const __m512i start_index = _mm512_set1_epi32(uint32_t(reader.block_index()-64));
+  uint32_t *dst = write_positions(indexer.tail, prev_structurals, positions_0_to_63(), start_index);
+  indexer.tail = write_positions(dst, structurals_1, positions_64_to_127(), start_index);
+  prev_structurals = block_2.structural_start();
+  // Only control characters are bad inside a string: the other bytes, and all bytes outside, are fine.
+  const uint64_t fine_1 = not_control(in_1) | ~block_1.non_quote_inside_string(~uint64_t(0));
+  const uint64_t fine_2 = not_control(in_2) | ~block_2.non_quote_inside_string(~uint64_t(0));
+  unescaped_chars_error |= ~(fine_1 & fine_2);
+  reader.advance();
 }
 }}}}
 SIMDJSON_POP_DISABLE_WARNINGS

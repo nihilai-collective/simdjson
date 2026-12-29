@@ -274,6 +274,12 @@ simdjson_inline error_code json_structural_indexer::index_small(const uint8_t *b
   return indexer.checker.errors();
 }
 
+// If the kernel sets SIMDJSON_GENERIC_STAGE1_CUSTOM_STEP_128, then it will provide its own version
+// of the code.
+#ifdef SIMDJSON_GENERIC_STAGE1_CUSTOM_STEP_128
+template<>
+simdjson_inline void json_structural_indexer::step<128>(const uint8_t *block, buf_block_reader<128> &reader) noexcept;
+#else
 template<>
 simdjson_inline void json_structural_indexer::step<128>(const uint8_t *block, buf_block_reader<128> &reader) noexcept {
   simd::simd8x64<uint8_t> in_1(block);
@@ -284,6 +290,7 @@ simdjson_inline void json_structural_indexer::step<128>(const uint8_t *block, bu
   this->next(in_2, block_2, reader.block_index()+64);
   reader.advance();
 }
+#endif // SIMDJSON_GENERIC_STAGE1_CUSTOM_STEP_128
 
 template<>
 simdjson_inline void json_structural_indexer::step<64>(const uint8_t *block, buf_block_reader<64> &reader) noexcept {
