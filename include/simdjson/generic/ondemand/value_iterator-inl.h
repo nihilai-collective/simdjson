@@ -995,7 +995,13 @@ simdjson_warn_unused simdjson_inline error_code value_iterator::skip_child(token
 
 simdjson_warn_unused simdjson_inline bool value_iterator::skip_scalar_element(token_position child_start) noexcept {
   if (logger::LOG_ENABLED || _json_iter->position() != child_start || _json_iter->depth() != depth() + 1) { return false; }
-  if (value_start_class[*_json_iter->peek(child_start)] != 0 || *_json_iter->peek(child_start + 1) != ',') { return false; }
+  if (value_start_class[*_json_iter->peek(child_start)] != 0) { return false; }
+  if (*_json_iter->peek(child_start + 1) != ',') {
+    // Most often the last element: skip it as skip_child() does, and leave the rest to the caller.
+    _json_iter->token.set_position(child_start + 1);
+    _json_iter->_depth = depth();
+    return false;
+  }
   // Same result as skip_child() and then has_next_element(), which would write the position twice,
   // and the depth twice only to restore it.
   _json_iter->token.set_position(child_start + 2);
