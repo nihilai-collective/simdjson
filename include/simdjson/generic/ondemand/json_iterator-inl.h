@@ -194,11 +194,26 @@ simdjson_warn_unused simdjson_inline error_code json_iterator::skip_rest(depth_t
     const uint8_t *const json = token.buf;
     depth_t depth = _depth;
     while (pos < end) {
-      depth += skip_depth_delta[json[*pos++]];
-      if (depth <= parent_depth) {
-        token.set_position(pos);
-        _depth = depth;
-        return SUCCESS;
+      // Read as unsigned bytes, the depth changes are 0, 1 and 255 = 256 - 1. The sum over four
+      // tokens is thus 256 times the number of closing brackets, plus the net depth change. If
+      // these closing brackets alone cannot reach the parent, no prefix of the four tokens can.
+      while (end - pos >= 4) {
+        const uint32_t sum = uint32_t(uint8_t(skip_depth_delta[json[pos[0]]])) + uint8_t(skip_depth_delta[json[pos[1]]])
+                           + uint8_t(skip_depth_delta[json[pos[2]]]) + uint8_t(skip_depth_delta[json[pos[3]]]);
+        const depth_t closing = depth_t((sum + 4) >> 8);
+        if (depth - closing <= parent_depth) { break; }
+        depth += depth_t(sum) - 256 * closing;
+        pos += 4;
+      }
+      // The end may be in the next four tokens: check them one at a time.
+      const token_position stop = end - pos >= 4 ? pos + 4 : end;
+      while (pos < stop) {
+        depth += skip_depth_delta[json[*pos++]];
+        if (depth <= parent_depth) {
+          token.set_position(pos);
+          _depth = depth;
+          return SUCCESS;
+        }
       }
     }
     token.set_position(pos);
