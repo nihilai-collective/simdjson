@@ -85,6 +85,11 @@ public:
   simdjson_warn_unused simdjson_inline error_code skip_partial(depth_t parent_depth) noexcept;
   /** Skips the tokens of a container that was entered until the depth returns to parent_depth. */
   simdjson_warn_unused simdjson_inline error_code skip_rest(depth_t parent_depth) noexcept;
+  /**
+   * Skip tokens from pos until the depth is parent_depth or less, or until end. Updates the depth
+   * and returns the position after the last token skipped.
+   */
+  static token_position skip_tokens(const uint8_t *json, token_position pos, token_position end, depth_t parent_depth, depth_t &depth) noexcept;
   /** Tells whether the token just consumed cannot follow the token before it. */
   simdjson_inline bool out_of_place(uint8_t current) const noexcept;
   simdjson_inline error_code out_of_place_error() noexcept;
