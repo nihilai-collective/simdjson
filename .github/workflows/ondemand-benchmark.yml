@@ -54,7 +54,7 @@ jobs:
           CANDIDATE_SHA=$(resolve "$CANDIDATE")
           if [ -n "$BASELINE" ]; then BASELINE_SHA=$(resolve "$BASELINE"); else BASELINE_SHA=$(git merge-base origin/master "$CANDIDATE_SHA"); fi
           echo "baseline $BASELINE_SHA, candidate $CANDIDATE_SHA" | tee -a "$GITHUB_STEP_SUMMARY"
-          for LEG in intel6975-clang intel6975-gcc intel8573-clang intel8573-gcc intel8573-msvc amd9v45-clang amd9v45-gcc amd9v45-msvc macos-clang macos-gcc; do
+          for LEG in intel6975-clang intel6975-gcc intel8573-msvc amd9v45-clang amd9v45-gcc amd9v45-msvc macos-clang macos-gcc; do
             gh workflow run ondemand-benchmark.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" \
               -f leg="$LEG" -f attempt=1 -f rounds="$ROUNDS" -f candidate="$CANDIDATE_SHA" -f baseline="$BASELINE_SHA"
           done
@@ -62,7 +62,7 @@ jobs:
   build:
     if: inputs.leg != ''
     runs-on: ${{ startsWith(inputs.leg, 'macos') && 'macos-latest' || endsWith(inputs.leg, 'msvc') && 'windows-latest' || 'ubuntu-latest' }}
-    container: ${{ endsWith(inputs.leg, '-gcc') && !startsWith(inputs.leg, 'macos') && 'gcc:16.2' || '' }}
+    container: ${{ contains(fromJSON('["intel6975-gcc","amd9v45-gcc"]'), inputs.leg) && 'gcc:16.2' || '' }}
     name: Benchmark on ${{ inputs.leg }}
     timeout-minutes: 120
     outputs:
