@@ -5,7 +5,7 @@ if(SIMDJSON_COMPETITION AND SIMDJSON_EXCEPTIONS AND COMMAND CPMAddPackage
    AND NOT CMAKE_VERSION VERSION_LESS 3.28)
   CPMAddPackage(
     NAME jsonifier
-    URL https://github.com/nihilai-collective/jsonifier/archive/d65c263222c7022932493d0afeeef0a320bb5430.zip
+    URL https://github.com/nihilai-collective/jsonifier/archive/d6ad6990e967305cc8c8618b8aea3fec14f9c136.zip
     EXCLUDE_FROM_ALL YES
   )
   add_library(jsonifier-stage1 STATIC EXCLUDE_FROM_ALL jsonifier_stage1.cpp)

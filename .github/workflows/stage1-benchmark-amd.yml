@@ -16,10 +16,6 @@ on:
         description: 'Commit to benchmark (leave empty for the tip of the branch)'
         required: false
         default: ''
-      blocks:
-        description: 'Blocks per step to compare with the normal config, such as 1 2 4 (leave empty for the bad values)'
-        required: false
-        default: ''
   push:
     branches:
       - add_jsonifier_stage_1
@@ -42,7 +38,6 @@ jobs:
       - name: Dispatch ${{ matrix.leg }} as its own run
         env:
           GH_TOKEN: ${{ github.token }}
-          BLOCKS: ${{ inputs.blocks }}
         run: >-
           gh workflow run stage1-benchmark-amd.yml
           --repo "$GITHUB_REPOSITORY"
@@ -50,7 +45,6 @@ jobs:
           -f leg=${{ matrix.leg }}
           -f attempt=1
           -f sha="$GITHUB_SHA"
-          -f blocks="$BLOCKS"
 
   build:
     if: inputs.leg != ''
@@ -142,7 +136,7 @@ jobs:
             -DBUILD_SHARED_LIBS=OFF
           cmake --build build --target parse -v
 
-      - name: Run stage 1 on every document
+      - name: Run stage 1 with the normal values, every other value and the worst values
         shell: bash
         env:
           LEG: ${{ inputs.leg }}
@@ -156,46 +150,7 @@ jobs:
           if [ "$CXX_BIN" = "cl" ]; then (cl 2>&1 || true) | sed -n 1p; else "$CXX_BIN" --version; fi | tee results/compiler.txt
           PYTHON=python3
           [ "$RUNNER_OS" = "Windows" ] && PYTHON=python
-          $PYTHON .github/stage1/run_stage1.py --build build --results results/normal --leg "$LEG" --kernel icelake --config normal --bad-values "${LEG##*-}-avx512"
-
-      - name: Change simd_config.hpp to bad values and rebuild
-        if: inputs.blocks == ''
-        shell: bash
-        env:
-          LEG: ${{ inputs.leg }}
-        run: |
-          set -euo pipefail
-          PYTHON=python3
-          [ "$RUNNER_OS" = "Windows" ] && PYTHON=python
-          $PYTHON .github/stage1/detune_simd_config.py --build build --config "${LEG##*-}-avx512"
-          cmake --build build --target parse -v
-
-      - name: Run stage 1 again with the bad values
-        if: inputs.blocks == ''
-        shell: bash
-        env:
-          LEG: ${{ inputs.leg }}
-        run: |
-          set -euo pipefail
-          PYTHON=python3
-          [ "$RUNNER_OS" = "Windows" ] && PYTHON=python
-          $PYTHON .github/stage1/run_stage1.py --build build --results results/bad --leg "$LEG" --kernel icelake --config bad --bad-values "${LEG##*-}-avx512" --compare results/normal
-
-      - name: Run stage 1 again with each requested blocks per step
-        if: inputs.blocks != ''
-        shell: bash
-        env:
-          LEG: ${{ inputs.leg }}
-          BLOCKS: ${{ inputs.blocks }}
-        run: |
-          set -euo pipefail
-          PYTHON=python3
-          [ "$RUNNER_OS" = "Windows" ] && PYTHON=python
-          for COUNT in $BLOCKS; do
-            $PYTHON .github/stage1/detune_simd_config.py --build build --config "${LEG##*-}-avx512" --blocks "$COUNT"
-            cmake --build build --target parse -v
-            $PYTHON .github/stage1/run_stage1.py --build build --results "results/blocks-$COUNT" --leg "$LEG" --kernel icelake --config bad --bad-values "${LEG##*-}-avx512" --blocks "$COUNT" --compare results/normal
-          done
+          $PYTHON .github/stage1/find_worst_values.py --build build --results results --leg "$LEG" --kernel icelake --config "${LEG##*-}-avx512"
 
       - name: Upload results
         if: always() && steps.cpu.outcome == 'success'
@@ -219,7 +174,6 @@ jobs:
           LEG: ${{ inputs.leg }}
           ATTEMPT: ${{ inputs.attempt }}
           SHA: ${{ inputs.sha }}
-          BLOCKS: ${{ inputs.blocks }}
         run: >-
           gh workflow run stage1-benchmark-amd.yml
           --repo "$GITHUB_REPOSITORY"
@@ -227,4 +181,3 @@ jobs:
           -f leg="$LEG"
           -f attempt=$(( ATTEMPT + 1 ))
           -f sha="$SHA"
-          -f blocks="$BLOCKS"

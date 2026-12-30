@@ -8,8 +8,6 @@ import subprocess
 import sys
 from pathlib import Path
 
-from detune_simd_config import CONFIGS
-
 MODE = re.compile(r"\(Jsonifier, ([^,]+), (\d+) blocks per step, tape step (\d+), no UTF-8 validation; simdjson does not either\)")
 
 
@@ -20,14 +18,11 @@ def run_parse(command):
     return result.stdout
 
 
-def check_compiled_values(compiled, changed_values, config):
-    for name, changed_value in changed_values.items():
-        value = compiled[name]
-        if config != "normal" and value != changed_value:
-            sys.exit(f"{name} was not changed: the program was compiled with {value} instead of {changed_value}")
-        if config == "normal" and value == changed_value:
-            sys.exit(f"{name} already has the changed value {changed_value} in the normal run")
-    print(f"{config} config, compiled with {compiled}", flush=True)
+def check_compiled_values(compiled, requested, name):
+    for value_name, value in requested.items():
+        if compiled[value_name] != value:
+            sys.exit(f"{value_name} is wrong: the program was compiled with {compiled[value_name]} instead of {value}")
+    print(f"{name} config, compiled with {compiled}", flush=True)
 
 
 def welch_t(simdjson, jsonifier):
@@ -61,7 +56,8 @@ def compare(normal, rows, config):
                      f"| {(medians['simdjson'][1] / medians['simdjson'][0] - 1) * 100:+.1f}% |")
     geomeans = {name: (math.exp(statistics.mean(values)) - 1) * 100 for name, values in logs.items()}
     lines += ["", f"{config} config: {counts['Win']} faster, {counts['Tie']} ties, {counts['Loss']} slower, "
-              f"geomean {geomeans['jsonifier']:+.1f}% (simdjson {geomeans['simdjson']:+.1f}%)."]
+              f"geomean {geomeans['jsonifier']:+.1f}% (simdjson {geomeans['simdjson']:+.1f}%).",
+              "", f"Lead over simdjson against the normal lead: {(math.exp(statistics.mean(logs['jsonifier']) - statistics.mean(logs['simdjson'])) - 1) * 100:+.1f}%."]
     return "\n".join(lines) + "\n"
 
 
@@ -71,16 +67,15 @@ def main():
     options.add_argument("--results", type=Path, required=True)
     options.add_argument("--leg", required=True)
     options.add_argument("--kernel", required=True)
-    options.add_argument("--config", choices=["normal", "bad"], required=True)
-    options.add_argument("--bad-values", choices=CONFIGS, required=True)
-    options.add_argument("--blocks", type=int, choices=[1, 2, 4, 8])
+    options.add_argument("--name", required=True)
+    options.add_argument("--blocks", type=int, required=True)
+    options.add_argument("--tape-step", type=int, required=True)
+    options.add_argument("--no-step-summary", action="store_true")
     options.add_argument("--compare", type=Path)
     options.add_argument("--rounds", type=int, default=10)
     options.add_argument("--iterations", type=int, default=200)
     args = options.parse_args()
-    changed_values = {"simdBlocksPerStep": args.blocks} if args.blocks else CONFIGS[args.bad_values][1]
-    if args.blocks:
-        args.config = f"{args.blocks}-block"
+    requested = {"simdBlocksPerStep": args.blocks, "simdTapeStep": args.tape_step}
     normal = json.loads((args.compare / "rounds.json").read_text(encoding="utf-8")) if args.compare else None
 
     name = "parse.exe" if sys.platform == "win32" else "parse"
@@ -102,7 +97,7 @@ def main():
             sys.exit("parse printed no Jsonifier section without UTF-8 validation: check the CMake configuration")
         compiled = {"simdBlocksPerStep": int(mode.group(2)), "simdTapeStep": int(mode.group(3))}
         if not rows:
-            check_compiled_values(compiled, changed_values, args.config)
+            check_compiled_values(compiled, requested, args.name)
         rows.append({"file": file.name, "bytes": file.stat().st_size, "minified": mode.group(1) == "minified", **compiled, "simdjson": [], "jsonifier": []})
 
     for number in range(args.rounds):
@@ -124,14 +119,14 @@ def main():
         lines.append(f"| {row['file']} | {'minified' if row['minified'] else 'regular'} | {before:.2f} | {after:.2f} "
                      f"| {(after / before - 1) * 100:+.1f}% | {row['t']:+.1f} | {row['verdict']} |")
     geomean = (math.exp(statistics.mean(logs)) - 1) * 100
-    summary = "\n".join([f"## Stage 1 on {args.leg}, {args.config} config ({compiled['simdBlocksPerStep']} blocks per step, tape step {compiled['simdTapeStep'] or 'unused'}): {counts['Win']} wins, {counts['Tie']} ties, {counts['Loss']} losses, geomean {geomean:+.1f}%", "",
+    summary = "\n".join([f"## Stage 1 on {args.leg}, {args.name} config ({compiled['simdBlocksPerStep']} blocks per step, tape step {compiled['simdTapeStep'] or 'unused'}): {counts['Win']} wins, {counts['Tie']} ties, {counts['Loss']} losses, geomean {geomean:+.1f}%", "",
                          f"Median of {args.rounds} rounds, best of {args.iterations} iterations each, UTF-8 validation off on both sides.", ""] + lines) + "\n"
     if normal:
-        summary += compare(normal, rows, args.config)
+        summary += compare(normal, rows, args.name)
     print(summary)
     (args.results / "summary.md").write_text(summary, encoding="utf-8")
     (args.results / "rounds.json").write_text(json.dumps(rows, indent=1), encoding="utf-8")
-    if "GITHUB_STEP_SUMMARY" in os.environ:
+    if "GITHUB_STEP_SUMMARY" in os.environ and not args.no_step_summary:
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as step_summary:
             step_summary.write(summary)
 
