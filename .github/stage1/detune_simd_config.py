@@ -16,11 +16,14 @@ def main():
     options = argparse.ArgumentParser()
     options.add_argument("--build", type=Path, required=True)
     options.add_argument("--config", choices=CONFIGS, required=True)
+    options.add_argument("--blocks", type=int, choices=[1, 2, 4, 8])
     args = options.parse_args()
 
     path = args.build / "_deps" / "jsonifier-src" / "include" / "jsonifier-incl" / "simd" / "simd_config.hpp"
     text = path.read_text(encoding="utf-8")
     condition, values = CONFIGS[args.config]
+    if args.blocks:
+        values = {"simdBlocksPerStep": args.blocks}
     start = text.find(condition + "\n")
     if start < 0:
         sys.exit(f"{condition} not found in {path}")

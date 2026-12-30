@@ -20,13 +20,13 @@ def run_parse(command):
     return result.stdout
 
 
-def check_compiled_values(compiled, bad_values, config):
-    for name, bad_value in bad_values.items():
+def check_compiled_values(compiled, changed_values, config):
+    for name, changed_value in changed_values.items():
         value = compiled[name]
-        if config == "bad" and value != bad_value:
-            sys.exit(f"{name} was not changed: the program was compiled with {value} instead of {bad_value}")
-        if config == "normal" and value == bad_value:
-            sys.exit(f"{name} already has the bad value {bad_value} in the normal run")
+        if config != "normal" and value != changed_value:
+            sys.exit(f"{name} was not changed: the program was compiled with {value} instead of {changed_value}")
+        if config == "normal" and value == changed_value:
+            sys.exit(f"{name} already has the changed value {changed_value} in the normal run")
     print(f"{config} config, compiled with {compiled}", flush=True)
 
 
@@ -73,10 +73,14 @@ def main():
     options.add_argument("--kernel", required=True)
     options.add_argument("--config", choices=["normal", "bad"], required=True)
     options.add_argument("--bad-values", choices=CONFIGS, required=True)
+    options.add_argument("--blocks", type=int, choices=[1, 2, 4, 8])
     options.add_argument("--compare", type=Path)
     options.add_argument("--rounds", type=int, default=10)
     options.add_argument("--iterations", type=int, default=200)
     args = options.parse_args()
+    changed_values = {"simdBlocksPerStep": args.blocks} if args.blocks else CONFIGS[args.bad_values][1]
+    if args.blocks:
+        args.config = f"{args.blocks}-block"
     normal = json.loads((args.compare / "rounds.json").read_text(encoding="utf-8")) if args.compare else None
 
     name = "parse.exe" if sys.platform == "win32" else "parse"
@@ -98,7 +102,7 @@ def main():
             sys.exit("parse printed no Jsonifier section without UTF-8 validation: check the CMake configuration")
         compiled = {"simdBlocksPerStep": int(mode.group(2)), "simdTapeStep": int(mode.group(3))}
         if not rows:
-            check_compiled_values(compiled, CONFIGS[args.bad_values][1], args.config)
+            check_compiled_values(compiled, changed_values, args.config)
         rows.append({"file": file.name, "bytes": file.stat().st_size, "minified": mode.group(1) == "minified", **compiled, "simdjson": [], "jsonifier": []})
 
     for number in range(args.rounds):
