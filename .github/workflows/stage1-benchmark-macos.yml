@@ -13,61 +13,47 @@ jobs:
   build:
     strategy:
       fail-fast: false
-      max-parallel: 1
+      max-parallel: 3
       matrix:
-        compiler: [clang, gcc]
+        include:
+          - { compiler: clang, version: '21', formula: llvm@21 }
+          - { compiler: clang, version: '22', formula: llvm@22 }
+          - { compiler: clang, version: '23', formula: llvm }
+          - { compiler: gcc, version: '14', formula: gcc@14 }
+          - { compiler: gcc, version: '15', formula: gcc@15 }
+          - { compiler: gcc, version: '16', formula: gcc }
 
     runs-on: macos-latest
-    name: Benchmark on macos-${{ matrix.compiler }}
+    name: Benchmark on macos-${{ matrix.compiler }}-${{ matrix.version }}
     timeout-minutes: 90
 
     steps:
       - uses: actions/checkout@v6
 
-      - name: Setup Clang (macOS)
-        if: matrix.compiler == 'clang'
+      - name: Setup ${{ matrix.compiler }} ${{ matrix.version }}
         run: |
           brew update
-          brew install llvm ninja
-          echo "CXX_BIN=$(brew --prefix llvm)/bin/clang++" >> $GITHUB_ENV
-          echo "C_BIN=$(brew --prefix llvm)/bin/clang" >> $GITHUB_ENV
+          brew install ${{ matrix.formula }} ninja
+          PREFIX=$(brew --prefix ${{ matrix.formula }})/bin
+          if [ "${{ matrix.compiler }}" = "gcc" ]; then
+            echo "CXX_BIN=$PREFIX/g++-${{ matrix.version }}" >> $GITHUB_ENV
+            echo "C_BIN=$PREFIX/gcc-${{ matrix.version }}" >> $GITHUB_ENV
+          else
+            echo "CXX_BIN=$PREFIX/clang++" >> $GITHUB_ENV
+            echo "C_BIN=$PREFIX/clang" >> $GITHUB_ENV
+          fi
 
-      - name: Setup GCC 16 (macOS)
-        if: matrix.compiler == 'gcc'
-        run: |
-          brew update
-          brew install gcc ninja
-          test -x "$(brew --prefix)/bin/g++-16"
-          echo "CXX_BIN=$(brew --prefix)/bin/g++-16" >> $GITHUB_ENV
-          echo "C_BIN=$(brew --prefix)/bin/gcc-16" >> $GITHUB_ENV
-
-      - name: Build parse
-        shell: bash
-        run: |
-          set -euo pipefail
-          cmake -S . -B build -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_CXX_COMPILER="$CXX_BIN" \
-            -DCMAKE_C_COMPILER="$C_BIN" \
-            -DSIMDJSON_DEVELOPER_MODE=ON \
-            -DSIMDJSON_COMPETITION=ON \
-            -DSIMDJSON_GOOGLE_BENCHMARKS=OFF \
-            -DSIMDJSON_SKIPUTF8VALIDATION=ON \
-            -DBUILD_SHARED_LIBS=OFF
-          cmake --build build --target parse -v
-
-      - name: Run stage 1 with the normal values, every other value and the worst values
+      - name: Run every value
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p results
           sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize | tee results/cpu.txt
-          "$CXX_BIN" --version | tee results/compiler.txt
-          python3 .github/stage1/find_worst_values.py --build build --results results --leg macos-${{ matrix.compiler }} --kernel arm64 --config ${{ matrix.compiler }}-neon
+          bash .github/stage1/run_version.sh macos-${{ matrix.compiler }} ${{ matrix.version }} arm64 ${{ matrix.compiler }}-neon
 
       - name: Upload results
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: stage1-macos-${{ matrix.compiler }}
+          name: stage1-macos-${{ matrix.compiler }}-${{ matrix.version }}
           path: results/

@@ -49,9 +49,8 @@ jobs:
   build:
     if: inputs.leg != ''
     runs-on: ${{ endsWith(inputs.leg, 'msvc') && 'windows-latest' || 'ubuntu-latest' }}
-    container: ${{ endsWith(inputs.leg, 'gcc') && 'gcc:16.2' || '' }}
     name: Benchmark on ${{ inputs.leg }}
-    timeout-minutes: 60
+    timeout-minutes: 120
     outputs:
       rejected: ${{ steps.cpu.outputs.rejected }}
 
@@ -86,72 +85,84 @@ jobs:
         with:
           ref: ${{ inputs.sha }}
 
-      - name: Setup GCC 16.2 (Linux)
-        if: endsWith(inputs.leg, 'gcc')
-        run: |
-          apt-get -y update
-          apt-get -y --no-install-recommends install cmake ninja-build git python3
-          echo "CXX_BIN=$(command -v g++)" >> $GITHUB_ENV
-          echo "C_BIN=$(command -v gcc)" >> $GITHUB_ENV
-
-      - name: Setup Clang 24 (Linux)
+      - name: Setup Clang 22, 23 and 24 (Linux)
         if: endsWith(inputs.leg, 'clang')
         shell: bash
         run: |
           set -euo pipefail
           CODENAME=$(lsb_release -cs)
           wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/llvm.asc >/dev/null
-          for SUITE in "llvm-toolchain-$CODENAME" "llvm-toolchain-$CODENAME-24"; do
+          for SUITE in "llvm-toolchain-$CODENAME" "llvm-toolchain-$CODENAME-22" "llvm-toolchain-$CODENAME-23" "llvm-toolchain-$CODENAME-24"; do
             if curl -fsI "https://apt.llvm.org/$CODENAME/dists/$SUITE/Release" >/dev/null; then
               echo "deb https://apt.llvm.org/$CODENAME/ $SUITE main" | sudo tee -a /etc/apt/sources.list.d/llvm-snapshot.list
             fi
           done
           sudo apt-get update
-          sudo apt-get install -y clang-24 lld-24 ninja-build
-          echo "CXX_BIN=/usr/bin/clang++-24" >> $GITHUB_ENV
-          echo "C_BIN=/usr/bin/clang-24" >> $GITHUB_ENV
+          sudo apt-get install -y clang-22 clang-23 clang-24 ninja-build
 
-      - name: Setup MSVC (Windows)
+      - name: Install the MSVC 14.50 toolset (Windows)
         if: endsWith(inputs.leg, 'msvc')
-        uses: ilammy/msvc-dev-cmd@v1
+        shell: pwsh
+        run: |
+          $installer = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer"
+          $path = & "$installer\vswhere.exe" -latest -property installationPath
+          $process = Start-Process "$installer\setup.exe" -Wait -PassThru -ArgumentList "modify --installPath `"$path`" --add Microsoft.VisualStudio.Component.VC.14.50.18.0.x86.x64 --quiet --norestart --nocache"
+          Write-Output "installer exit code $($process.ExitCode)"
+          Get-ChildItem "$path\VC\Tools\MSVC" -Name
+          "VCVARS=$path\VC\Auxiliary\Build\vcvarsall.bat" >> $env:GITHUB_ENV
 
-      - name: Select MSVC compilers (Windows)
-        if: endsWith(inputs.leg, 'msvc')
+      - name: Record the CPU
         shell: bash
         run: |
-          echo "CXX_BIN=cl" >> $GITHUB_ENV
-          echo "C_BIN=cl" >> $GITHUB_ENV
-
-      - name: Build parse
-        shell: bash
-        run: |
-          set -euo pipefail
-          cmake -S . -B build -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_CXX_COMPILER="$CXX_BIN" \
-            -DCMAKE_C_COMPILER="$C_BIN" \
-            -DSIMDJSON_DEVELOPER_MODE=ON \
-            -DSIMDJSON_COMPETITION=ON \
-            -DSIMDJSON_GOOGLE_BENCHMARKS=OFF \
-            -DSIMDJSON_SKIPUTF8VALIDATION=ON \
-            -DBUILD_SHARED_LIBS=OFF
-          cmake --build build --target parse -v
-
-      - name: Run stage 1 with the normal values, every other value and the worst values
-        shell: bash
-        env:
-          LEG: ${{ inputs.leg }}
-        run: |
-          set -euo pipefail
           mkdir -p results
           case "$RUNNER_OS" in
             Windows) powershell -NoProfile -Command "Get-CimInstance Win32_Processor | Format-List Name,NumberOfCores,NumberOfLogicalProcessors" ;;
             *) lscpu ;;
           esac | tee results/cpu.txt
-          if [ "$CXX_BIN" = "cl" ]; then (cl 2>&1 || true) | sed -n 1p; else "$CXX_BIN" --version; fi | tee results/compiler.txt
-          PYTHON=python3
-          [ "$RUNNER_OS" = "Windows" ] && PYTHON=python
-          $PYTHON .github/stage1/find_worst_values.py --build build --results results --leg "$LEG" --kernel icelake --config "${LEG##*-}-avx512"
+
+      - name: Run every value with Clang 22, 23 and 24 (Linux)
+        if: endsWith(inputs.leg, 'clang')
+        shell: bash
+        env:
+          LEG: ${{ inputs.leg }}
+        run: |
+          FAILED=
+          for VERSION in 22 23 24; do
+            CXX_BIN=/usr/bin/clang++-$VERSION C_BIN=/usr/bin/clang-$VERSION \
+              bash .github/stage1/run_version.sh "$LEG" "$VERSION" icelake clang-avx512 || FAILED="$FAILED $VERSION"
+          done
+          [ -z "$FAILED" ] || { echo "failed versions:$FAILED" >&2; exit 1; }
+
+      - name: Run every value with GCC 14.4, 15.3 and 16.2 (Linux)
+        if: endsWith(inputs.leg, 'gcc')
+        shell: bash
+        env:
+          LEG: ${{ inputs.leg }}
+        run: |
+          FAILED=
+          for VERSION in 14.4 15.3 16.2; do
+            docker run --rm -v "$PWD:/work" -v "$GITHUB_STEP_SUMMARY:/summary.md" -w /work \
+              -e GITHUB_STEP_SUMMARY=/summary.md -e CXX_BIN=/usr/local/bin/g++ -e C_BIN=/usr/local/bin/gcc "gcc:$VERSION" \
+              bash -c 'apt-get -qq update && apt-get -qq -y --no-install-recommends install cmake ninja-build git python3 && git config --global --add safe.directory /work && exec bash .github/stage1/run_version.sh "$@"' \
+              run "$LEG" "$VERSION" icelake gcc-avx512 || FAILED="$FAILED $VERSION"
+          done
+          [ -z "$FAILED" ] || { echo "failed versions:$FAILED" >&2; exit 1; }
+
+      - name: Run every value with MSVC 14.44, 14.50 and 14.52 (Windows)
+        if: endsWith(inputs.leg, 'msvc')
+        shell: pwsh
+        env:
+          LEG: ${{ inputs.leg }}
+          CXX_BIN: cl
+          C_BIN: cl
+        run: |
+          $failed = @()
+          foreach ($version in "14.44", "14.50", "14.52") {
+            cmd /s /c "`"$env:VCVARS`" x64 -vcvars_ver=$version && `"$env:ProgramFiles\Git\bin\bash.exe`" .github/stage1/run_version.sh $env:LEG $version icelake msvc-avx512"
+            if ($LASTEXITCODE -ne 0) { $failed += $version }
+          }
+          if ($failed) { Write-Error "failed versions: $failed"; exit 1 }
+          exit 0
 
       - name: Upload results
         if: always() && steps.cpu.outcome == 'success'
