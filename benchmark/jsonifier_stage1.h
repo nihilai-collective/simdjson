@@ -17,6 +17,10 @@ public:
   // Number of 64-byte blocks that Jsonifier was compiled to scan per step.
   static size_t blocks_per_step();
 
+  // Number of indexes that Jsonifier was compiled to write at once, or 0 with
+  // AVX-512, which does not use a tape step.
+  static size_t tape_step();
+
   // Returns the structural indexes, followed by the length of the document.
   const uint32_t *index(const char *json, size_t length, bool minified);
 

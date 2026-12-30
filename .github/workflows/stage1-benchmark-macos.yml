@@ -63,7 +63,7 @@ jobs:
           mkdir -p results
           sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize | tee results/cpu.txt
           "$CXX_BIN" --version | tee results/compiler.txt
-          python3 .github/stage1/run_stage1.py --build build --results results/normal --leg macos-${{ matrix.compiler }} --kernel arm64 --config normal
+          python3 .github/stage1/run_stage1.py --build build --results results/normal --leg macos-${{ matrix.compiler }} --kernel arm64 --config normal --bad-values ${{ matrix.compiler }}-neon
 
       - name: Change simd_config.hpp to bad values and rebuild
         shell: bash
@@ -76,7 +76,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python3 .github/stage1/run_stage1.py --build build --results results/bad --leg macos-${{ matrix.compiler }} --kernel arm64 --config bad --compare results/normal
+          python3 .github/stage1/run_stage1.py --build build --results results/bad --leg macos-${{ matrix.compiler }} --kernel arm64 --config bad --bad-values ${{ matrix.compiler }}-neon --compare results/normal
 
       - name: Upload results
         if: always()

@@ -8,7 +8,9 @@ import subprocess
 import sys
 from pathlib import Path
 
-MODE = re.compile(r"\(Jsonifier, ([^,]+), (\d+) blocks per step, no UTF-8 validation; simdjson does not either\)")
+from detune_simd_config import CONFIGS
+
+MODE = re.compile(r"\(Jsonifier, ([^,]+), (\d+) blocks per step, tape step (\d+), no UTF-8 validation; simdjson does not either\)")
 
 
 def run_parse(command):
@@ -16,6 +18,16 @@ def run_parse(command):
     if result.returncode != 0:
         sys.exit(f"{command} exited with {result.returncode}\n{result.stdout}\n{result.stderr}")
     return result.stdout
+
+
+def check_compiled_values(compiled, bad_values, config):
+    for name, bad_value in bad_values.items():
+        value = compiled[name]
+        if config == "bad" and value != bad_value:
+            sys.exit(f"{name} was not changed: the program was compiled with {value} instead of {bad_value}")
+        if config == "normal" and value == bad_value:
+            sys.exit(f"{name} already has the bad value {bad_value} in the normal run")
+    print(f"{config} config, compiled with {compiled}", flush=True)
 
 
 def welch_t(simdjson, jsonifier):
@@ -59,7 +71,8 @@ def main():
     options.add_argument("--results", type=Path, required=True)
     options.add_argument("--leg", required=True)
     options.add_argument("--kernel", required=True)
-    options.add_argument("--config", required=True)
+    options.add_argument("--config", choices=["normal", "bad"], required=True)
+    options.add_argument("--bad-values", choices=CONFIGS, required=True)
     options.add_argument("--compare", type=Path)
     options.add_argument("--rounds", type=int, default=10)
     options.add_argument("--iterations", type=int, default=200)
@@ -83,10 +96,10 @@ def main():
         mode = MODE.search(details)
         if not mode:
             sys.exit("parse printed no Jsonifier section without UTF-8 validation: check the CMake configuration")
-        rows.append({"file": file.name, "bytes": file.stat().st_size, "minified": mode.group(1) == "minified", "blocks": int(mode.group(2)), "simdjson": [], "jsonifier": []})
-
-    if normal and normal[0]["blocks"] == rows[0]["blocks"]:
-        sys.exit("both runs use the same blocks per step: the changed configuration was not compiled")
+        compiled = {"simdBlocksPerStep": int(mode.group(2)), "simdTapeStep": int(mode.group(3))}
+        if not rows:
+            check_compiled_values(compiled, CONFIGS[args.bad_values][1], args.config)
+        rows.append({"file": file.name, "bytes": file.stat().st_size, "minified": mode.group(1) == "minified", **compiled, "simdjson": [], "jsonifier": []})
 
     for number in range(args.rounds):
         for file, row in zip(files, rows):
@@ -107,7 +120,7 @@ def main():
         lines.append(f"| {row['file']} | {'minified' if row['minified'] else 'regular'} | {before:.2f} | {after:.2f} "
                      f"| {(after / before - 1) * 100:+.1f}% | {row['t']:+.1f} | {row['verdict']} |")
     geomean = (math.exp(statistics.mean(logs)) - 1) * 100
-    summary = "\n".join([f"## Stage 1 on {args.leg}, {args.config} config ({rows[0]['blocks']} blocks per step): {counts['Win']} wins, {counts['Tie']} ties, {counts['Loss']} losses, geomean {geomean:+.1f}%", "",
+    summary = "\n".join([f"## Stage 1 on {args.leg}, {args.config} config ({compiled['simdBlocksPerStep']} blocks per step, tape step {compiled['simdTapeStep'] or 'unused'}): {counts['Win']} wins, {counts['Tie']} ties, {counts['Loss']} losses, geomean {geomean:+.1f}%", "",
                          f"Median of {args.rounds} rounds, best of {args.iterations} iterations each, UTF-8 validation off on both sides.", ""] + lines) + "\n"
     if normal:
         summary += compare(normal, rows, args.config)

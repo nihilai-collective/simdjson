@@ -150,7 +150,7 @@ jobs:
           if [ "$CXX_BIN" = "cl" ]; then (cl 2>&1 || true) | sed -n 1p; else "$CXX_BIN" --version; fi | tee results/compiler.txt
           PYTHON=python3
           [ "$RUNNER_OS" = "Windows" ] && PYTHON=python
-          $PYTHON .github/stage1/run_stage1.py --build build --results results/normal --leg "$LEG" --kernel icelake --config normal
+          $PYTHON .github/stage1/run_stage1.py --build build --results results/normal --leg "$LEG" --kernel icelake --config normal --bad-values "${LEG##*-}-avx512"
 
       - name: Change simd_config.hpp to bad values and rebuild
         shell: bash
@@ -171,7 +171,7 @@ jobs:
           set -euo pipefail
           PYTHON=python3
           [ "$RUNNER_OS" = "Windows" ] && PYTHON=python
-          $PYTHON .github/stage1/run_stage1.py --build build --results results/bad --leg "$LEG" --kernel icelake --config bad --compare results/normal
+          $PYTHON .github/stage1/run_stage1.py --build build --results results/bad --leg "$LEG" --kernel icelake --config bad --bad-values "${LEG##*-}-avx512" --compare results/normal
 
       - name: Upload results
         if: always() && steps.cpu.outcome == 'success'

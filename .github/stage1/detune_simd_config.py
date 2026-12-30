@@ -38,4 +38,5 @@ def main():
         config.write(text[:start] + block + text[end:])
 
 
-main()
+if __name__ == "__main__":
+    main()
