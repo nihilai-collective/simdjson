@@ -1,0 +1,73 @@
+name: Stage 1 Benchmark (macOS)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - add_jsonifier_stage_1
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        compiler: [clang, gcc]
+
+    runs-on: macos-latest
+    name: Benchmark on macos-${{ matrix.compiler }}
+    timeout-minutes: 60
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Setup Clang (macOS)
+        if: matrix.compiler == 'clang'
+        run: |
+          brew update
+          brew install llvm ninja
+          echo "CXX_BIN=$(brew --prefix llvm)/bin/clang++" >> $GITHUB_ENV
+          echo "C_BIN=$(brew --prefix llvm)/bin/clang" >> $GITHUB_ENV
+
+      - name: Setup GCC 16 (macOS)
+        if: matrix.compiler == 'gcc'
+        run: |
+          brew update
+          brew install gcc ninja
+          test -x "$(brew --prefix)/bin/g++-16"
+          echo "CXX_BIN=$(brew --prefix)/bin/g++-16" >> $GITHUB_ENV
+          echo "C_BIN=$(brew --prefix)/bin/gcc-16" >> $GITHUB_ENV
+
+      - name: Build parse
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_COMPILER="$CXX_BIN" \
+            -DCMAKE_C_COMPILER="$C_BIN" \
+            -DSIMDJSON_DEVELOPER_MODE=ON \
+            -DSIMDJSON_COMPETITION=ON \
+            -DSIMDJSON_GOOGLE_BENCHMARKS=OFF \
+            -DSIMDJSON_SKIPUTF8VALIDATION=ON \
+            -DBUILD_SHARED_LIBS=OFF
+          cmake --build build --target parse -v
+
+      - name: Run stage 1 on every document
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p results
+          sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize | tee results/cpu.txt
+          "$CXX_BIN" --version | tee results/compiler.txt
+          python3 .github/stage1/run_stage1.py --build build --results results --leg macos-${{ matrix.compiler }} --kernel arm64
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage1-macos-${{ matrix.compiler }}
+          path: results/

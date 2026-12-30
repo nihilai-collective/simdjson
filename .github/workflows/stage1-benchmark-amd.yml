@@ -1,0 +1,183 @@
+name: Stage 1 Benchmark (AMD EPYC 9V45)
+run-name: ${{ inputs.leg && format('{0} attempt {1}, {2}', inputs.leg, inputs.attempt, inputs.sha) || github.event.head_commit.message || github.workflow }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      leg:
+        description: 'Single leg to run: amd9v45-clang, amd9v45-gcc or amd9v45-msvc (leave empty for all)'
+        required: false
+        default: ''
+      attempt:
+        description: 'Attempt number of this leg'
+        required: false
+        default: '1'
+      sha:
+        description: 'Commit to benchmark (leave empty for the tip of the branch)'
+        required: false
+        default: ''
+  push:
+    branches:
+      - add_jsonifier_stage_1
+
+permissions:
+  contents: read
+
+jobs:
+  Dispatch-Legs:
+    runs-on: ubuntu-latest
+    if: inputs.leg == ''
+    permissions:
+      actions: write
+      contents: read
+    strategy:
+      matrix:
+        leg: [amd9v45-clang, amd9v45-gcc, amd9v45-msvc]
+
+    steps:
+      - name: Dispatch ${{ matrix.leg }} as its own run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          gh workflow run stage1-benchmark-amd.yml
+          --repo "$GITHUB_REPOSITORY"
+          --ref "$GITHUB_REF_NAME"
+          -f leg=${{ matrix.leg }}
+          -f attempt=1
+          -f sha="$GITHUB_SHA"
+
+  build:
+    if: inputs.leg != ''
+    runs-on: ${{ endsWith(inputs.leg, 'msvc') && 'windows-latest' || 'ubuntu-latest' }}
+    container: ${{ endsWith(inputs.leg, 'gcc') && 'gcc:16.2' || '' }}
+    name: Benchmark on ${{ inputs.leg }}
+    timeout-minutes: 60
+    outputs:
+      rejected: ${{ steps.cpu.outputs.rejected }}
+
+    steps:
+      - name: Reject runners without the wanted CPU
+        id: cpu
+        shell: bash
+        env:
+          ATTEMPT: ${{ inputs.attempt }}
+          LEG: ${{ inputs.leg }}
+        run: |
+          case "$LEG" in
+            amd9v45-*) EXPECTED='EPYC 9V45' ;;
+            *) echo "unknown leg $LEG" >&2; echo "rejected=false" >> "$GITHUB_OUTPUT"; exit 1 ;;
+          esac
+          case "$RUNNER_OS" in
+            Windows) CPU=$(powershell -NoProfile -Command "(Get-CimInstance Win32_Processor | Select-Object -First 1).Name") ;;
+            *) CPU=$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2-) ;;
+          esac
+          CPU=$(echo "$CPU" | tr -d '\r' | sed 's/([Rr])//g;s/^ *//;s/ *$//')
+          echo "CPU: $CPU"
+          shopt -s nocasematch
+          if [[ "$CPU" != *"$EXPECTED"* ]]; then
+            echo "rejected=true" >> "$GITHUB_OUTPUT"
+            echo "Landed on $CPU instead of $EXPECTED on attempt $ATTEMPT, aborting so this leg reruns on a different runner." >&2
+            exit 1
+          fi
+          echo "rejected=false" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.sha }}
+
+      - name: Setup GCC 16.2 (Linux)
+        if: endsWith(inputs.leg, 'gcc')
+        run: |
+          apt-get -y update
+          apt-get -y --no-install-recommends install cmake ninja-build git python3
+          echo "CXX_BIN=$(command -v g++)" >> $GITHUB_ENV
+          echo "C_BIN=$(command -v gcc)" >> $GITHUB_ENV
+
+      - name: Setup Clang 24 (Linux)
+        if: endsWith(inputs.leg, 'clang')
+        shell: bash
+        run: |
+          set -euo pipefail
+          CODENAME=$(lsb_release -cs)
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/llvm.asc >/dev/null
+          for SUITE in "llvm-toolchain-$CODENAME" "llvm-toolchain-$CODENAME-24"; do
+            if curl -fsI "https://apt.llvm.org/$CODENAME/dists/$SUITE/Release" >/dev/null; then
+              echo "deb https://apt.llvm.org/$CODENAME/ $SUITE main" | sudo tee -a /etc/apt/sources.list.d/llvm-snapshot.list
+            fi
+          done
+          sudo apt-get update
+          sudo apt-get install -y clang-24 lld-24 ninja-build
+          echo "CXX_BIN=/usr/bin/clang++-24" >> $GITHUB_ENV
+          echo "C_BIN=/usr/bin/clang-24" >> $GITHUB_ENV
+
+      - name: Setup MSVC (Windows)
+        if: endsWith(inputs.leg, 'msvc')
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Select MSVC compilers (Windows)
+        if: endsWith(inputs.leg, 'msvc')
+        shell: bash
+        run: |
+          echo "CXX_BIN=cl" >> $GITHUB_ENV
+          echo "C_BIN=cl" >> $GITHUB_ENV
+
+      - name: Build parse
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_COMPILER="$CXX_BIN" \
+            -DCMAKE_C_COMPILER="$C_BIN" \
+            -DSIMDJSON_DEVELOPER_MODE=ON \
+            -DSIMDJSON_COMPETITION=ON \
+            -DSIMDJSON_GOOGLE_BENCHMARKS=OFF \
+            -DSIMDJSON_SKIPUTF8VALIDATION=ON \
+            -DBUILD_SHARED_LIBS=OFF
+          cmake --build build --target parse -v
+
+      - name: Run stage 1 on every document
+        shell: bash
+        env:
+          LEG: ${{ inputs.leg }}
+        run: |
+          set -euo pipefail
+          mkdir -p results
+          case "$RUNNER_OS" in
+            Windows) powershell -NoProfile -Command "Get-CimInstance Win32_Processor | Format-List Name,NumberOfCores,NumberOfLogicalProcessors" ;;
+            *) lscpu ;;
+          esac | tee results/cpu.txt
+          if [ "$CXX_BIN" = "cl" ]; then (cl 2>&1 || true) | sed -n 1p; else "$CXX_BIN" --version; fi | tee results/compiler.txt
+          PYTHON=python3
+          [ "$RUNNER_OS" = "Windows" ] && PYTHON=python
+          $PYTHON .github/stage1/run_stage1.py --build build --results results --leg "$LEG" --kernel icelake
+
+      - name: Upload results
+        if: always() && steps.cpu.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage1-${{ inputs.leg }}
+          path: results/
+
+  Relaunch-Leg:
+    runs-on: ubuntu-latest
+    needs: build
+    if: always() && inputs.leg != '' && needs.build.outputs.rejected == 'true' && fromJSON(inputs.attempt) < 100
+    permissions:
+      actions: write
+      contents: read
+
+    steps:
+      - name: Dispatch ${{ inputs.leg }} again on a fresh runner
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LEG: ${{ inputs.leg }}
+          ATTEMPT: ${{ inputs.attempt }}
+          SHA: ${{ inputs.sha }}
+        run: >-
+          gh workflow run stage1-benchmark-amd.yml
+          --repo "$GITHUB_REPOSITORY"
+          --ref "$GITHUB_REF_NAME"
+          -f leg="$LEG"
+          -f attempt=$(( ATTEMPT + 1 ))
+          -f sha="$SHA"
