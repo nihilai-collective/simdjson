@@ -4,6 +4,9 @@
 #include <counters/event_counter.h>
 using namespace counters;
 #include "simdjson.h"
+#ifdef SIMDJSON_COMPETITION_JSONIFIER
+#include "jsonifier_stage1.h"
+#endif
 
 #include <cassert>
 #include <cctype>
@@ -27,6 +30,7 @@ using namespace counters;
 #include <set>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #ifdef __linux__
@@ -239,7 +243,8 @@ enum class BenchmarkStage {
   ALL, // This excludes allocation
   ALLOCATE,
   STAGE1,
-  STAGE2
+  STAGE2,
+  JSONIFIER_STAGE1
 };
 
 const char* benchmark_stage_name(BenchmarkStage stage) {
@@ -248,6 +253,7 @@ const char* benchmark_stage_name(BenchmarkStage stage) {
     case BenchmarkStage::ALLOCATE: return "Allocate";
     case BenchmarkStage::STAGE1: return "Stage 1";
     case BenchmarkStage::STAGE2: return "Stage 2";
+    case BenchmarkStage::JSONIFIER_STAGE1: return "Jsonifier";
     default: return "Unknown";
   }
 }
@@ -274,6 +280,14 @@ struct benchmarker {
   event_aggregate stage1{};
   // Speed and event summary for stage 2
   event_aggregate stage2{};
+#ifdef SIMDJSON_COMPETITION_JSONIFIER
+  // Speed and event summary for stage 1 of Jsonifier
+  event_aggregate jsonifier_stage1_events{};
+  // Whether the document has no white space outside of its strings, except at the end
+  bool minified = false;
+  // Length of the document given to Jsonifier: a minified document must not end with white space
+  size_t jsonifier_length = 0;
+#endif
   // Speed and event summary for allocation
   event_aggregate allocate_stage{};
   // Speed and event summary for the repeatly-parsing mode
@@ -287,6 +301,9 @@ struct benchmarker {
       exit_error(string("Could not load the file ") + filename);
     }
     verbose() << "[verbose] loaded " << filename << endl;
+#ifdef SIMDJSON_COMPETITION_JSONIFIER
+    detect_minified();
+#endif
   }
 
   ~benchmarker() {
@@ -304,6 +321,9 @@ struct benchmarker {
       case BenchmarkStage::STAGE1: return this->stage1;
       case BenchmarkStage::STAGE2: return this->stage2;
       case BenchmarkStage::ALLOCATE: return this->allocate_stage;
+#ifdef SIMDJSON_COMPETITION_JSONIFIER
+      case BenchmarkStage::JSONIFIER_STAGE1: return this->jsonifier_stage1_events;
+#endif
       default: exit_error("Unknown stage"); return this->all_stages_without_allocation;
     }
   }
@@ -375,6 +395,46 @@ struct benchmarker {
     }
   }
 
+#ifdef SIMDJSON_COMPETITION_JSONIFIER
+  void detect_minified() {
+    const size_t trimmed_length = std::string_view(json).find_last_not_of(" \t\r\n") + 1;
+    vector<char> buffer(json.size() + SIMDJSON_PADDING);
+    size_t minified_length = 0;
+    auto error = simdjson::minify(json.data(), json.size(), buffer.data(), minified_length);
+    minified = !error && minified_length == trimmed_length;
+    jsonifier_length = minified ? trimmed_length : json.size();
+  }
+
+  // Jsonifier must find the same structural indexes as simdjson.
+  void check_jsonifier() const {
+    dom::parser parser;
+    error_code error = parser.allocate(json.size());
+    if (!error) {
+      error = parser.implementation->stage1(reinterpret_cast<const uint8_t *>(json.data()), json.size(), stage1_mode::regular);
+    }
+    if (error) {
+      exit_error(string("Failed to parse ") + filename + " during stage 1: " + error_message(error));
+    }
+    jsonifier_stage1 indexer;
+    const uint32_t *indexes = indexer.index(json.data(), jsonifier_length, minified);
+    const size_t count = parser.implementation->n_structural_indexes;
+    if (!std::equal(indexes, indexes + count, parser.implementation->structural_indexes.get()) || indexes[count] != jsonifier_length) {
+      exit_error(string("Jsonifier and simdjson disagree on the structural indexes of ") + filename);
+    }
+  }
+
+  simdjson_inline void run_jsonifier_iteration(bool hotbuffers) {
+    jsonifier_stage1 indexer;
+    if (hotbuffers) {
+      indexer.index(json.data(), jsonifier_length, minified);
+    }
+    collector.start();
+    indexer.index(json.data(), jsonifier_length, minified);
+    event_count jsonifier_count = collector.end();
+    jsonifier_stage1_events << jsonifier_count;
+  }
+#endif
+
   void run_loop(size_t iterations) {
     dom::parser parser;
     auto firstresult = unpadded
@@ -402,6 +462,16 @@ struct benchmarker {
     for (size_t i = 0; i<iterations; i++) {
       run_iteration(stage1_only, hotbuffers);
     }
+#ifdef SIMDJSON_COMPETITION_JSONIFIER
+    if (stage1_only) {
+      if (jsonifier_stage1_events.iterations == 0) {
+        check_jsonifier();
+      }
+      for (size_t i = 0; i<iterations; i++) {
+        run_jsonifier_iteration(hotbuffers);
+      }
+    }
+#endif
     run_loop(iterations);
   }
 
@@ -472,7 +542,7 @@ struct benchmarker {
 
       double gb = static_cast<double>(json.size()) / 1000000000.0;
       if (collector.has_events()) {
-        printf("\"%s\"\t%f\t%f\t%f\t%f\t%f\t%f\t%f\n",
+        printf("\"%s\"\t%f\t%f\t%f\t%f\t%f\t%f\t%f",
                 base,
                 allocate_stage.best.cycles() / static_cast<double>(json.size()),
                 stage1.best.cycles() / static_cast<double>(json.size()),
@@ -482,12 +552,18 @@ struct benchmarker {
                 gb / stage1.best.elapsed_sec(),
                 gb / stage2.best.elapsed_sec());
       } else {
-        printf("\"%s\"\t\t\t\t\t%f\t%f\t%f\n",
+        printf("\"%s\"\t\t\t\t\t%f\t%f\t%f",
                 base,
                 gb / all_stages_without_allocation.best.elapsed_sec(),
                 gb / stage1.best.elapsed_sec(),
                 gb / stage2.best.elapsed_sec());
       }
+#ifdef SIMDJSON_COMPETITION_JSONIFIER
+      if (stage1_only) {
+        printf("\t%f", gb / jsonifier_stage1_events.best.elapsed_sec());
+      }
+#endif
+      printf("\n");
       free(filename_copy);
     } else {
       printf("\n");
@@ -522,6 +598,14 @@ struct benchmarker {
       }
       printf("|- Stage 1\n");
       print_aggregate("|    ", stage1.best);
+#ifdef SIMDJSON_COMPETITION_JSONIFIER
+      if (stage1_only) {
+        printf("|- Stage 1 (Jsonifier, %s, no UTF-8 validation; simdjson %s)\n",
+          minified ? "minified" : "not minified",
+          SIMDJSON_UTF8VALIDATION ? "validates UTF-8" : "does not either");
+        print_aggregate("|    ", jsonifier_stage1_events.best);
+      }
+#endif
       if(!stage1_only) {
         printf("|- Stage 2\n");
         print_aggregate("|    ", stage2.best);

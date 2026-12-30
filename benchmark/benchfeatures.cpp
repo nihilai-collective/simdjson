@@ -123,6 +123,11 @@ struct option_struct {
   template<typename F>
   void each_stage(const F& f) const {
     f(BenchmarkStage::STAGE1);
+#ifdef SIMDJSON_COMPETITION_JSONIFIER
+    if (this->stage1_only) {
+      f(BenchmarkStage::JSONIFIER_STAGE1);
+    }
+#endif
     if (!this->stage1_only) {
       f(BenchmarkStage::STAGE2);
       f(BenchmarkStage::ALL);

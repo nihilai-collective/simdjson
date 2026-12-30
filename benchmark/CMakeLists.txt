@@ -1,3 +1,20 @@
+# Jsonifier is a competitor in the stage 1 benchmarks (parse and benchfeatures
+# with -s stage1). It needs C++23.
+if(SIMDJSON_COMPETITION AND SIMDJSON_EXCEPTIONS AND COMMAND CPMAddPackage
+   AND "cxx_std_23" IN_LIST CMAKE_CXX_COMPILE_FEATURES
+   AND NOT CMAKE_VERSION VERSION_LESS 3.28)
+  CPMAddPackage(
+    NAME jsonifier
+    URL https://github.com/nihilai-collective/jsonifier/archive/d65c263222c7022932493d0afeeef0a320bb5430.zip
+    EXCLUDE_FROM_ALL YES
+  )
+  add_library(jsonifier-stage1 STATIC EXCLUDE_FROM_ALL jsonifier_stage1.cpp)
+  target_compile_features(jsonifier-stage1 PRIVATE cxx_std_23)
+  target_link_libraries(jsonifier-stage1 PRIVATE Jsonifier)
+  target_include_directories(jsonifier-stage1 INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}")
+  target_compile_definitions(jsonifier-stage1 INTERFACE SIMDJSON_COMPETITION_JSONIFIER)
+endif()
+
 add_subdirectory(dom)
 
 
@@ -20,6 +37,9 @@ endif(SIMDJSON_STATIC_REFLECTION_ENABLED)
 add_executable(get_corpus_benchmark get_corpus_benchmark.cpp)
 if(TARGET counters)
   add_executable(benchfeatures benchfeatures.cpp)
+  if(TARGET jsonifier-stage1)
+    target_link_libraries(benchfeatures PRIVATE jsonifier-stage1)
+  endif()
   # Uses counters + from/benchmark_helpers.h, not Google Benchmark, so it
   # does not belong behind the benchmark::benchmark guard below.
   add_executable(bench_object_revert_position bench_object_revert_position.cpp)
