@@ -8,7 +8,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-MODE = re.compile(r"\(Jsonifier, ([^,]+), no UTF-8 validation; simdjson does not either\)")
+MODE = re.compile(r"\(Jsonifier, ([^,]+), (\d+) blocks per step, no UTF-8 validation; simdjson does not either\)")
 
 
 def run_parse(command):
@@ -32,15 +32,39 @@ def verdict(t):
     return "Win" if t > 0 else "Loss"
 
 
+def compare(normal, rows, config):
+    counts = {"Win": 0, "Tie": 0, "Loss": 0}
+    logs = {"jsonifier": [], "simdjson": []}
+    lines = ["", f"### Jsonifier, {config} config against normal config", "",
+             "simdjson is the same binary code in both runs, so its change is noise.", "",
+             f"| Document | normal GB/s | {config} GB/s | Delta | Welch t | Verdict | simdjson change |", "| :--- | ---: | ---: | ---: | ---: | :--- | ---: |"]
+    for before, after in zip(normal, rows):
+        medians = {name: (statistics.median(before[name]), statistics.median(after[name])) for name in logs}
+        for name, (old, new) in medians.items():
+            logs[name].append(math.log(new / old))
+        t = welch_t(before["jsonifier"], after["jsonifier"])
+        counts[verdict(t)] += 1
+        old, new = medians["jsonifier"]
+        lines.append(f"| {after['file']} | {old:.2f} | {new:.2f} | {(new / old - 1) * 100:+.1f}% | {t:+.1f} | {verdict(t)} "
+                     f"| {(medians['simdjson'][1] / medians['simdjson'][0] - 1) * 100:+.1f}% |")
+    geomeans = {name: (math.exp(statistics.mean(values)) - 1) * 100 for name, values in logs.items()}
+    lines += ["", f"{config} config: {counts['Win']} faster, {counts['Tie']} ties, {counts['Loss']} slower, "
+              f"geomean {geomeans['jsonifier']:+.1f}% (simdjson {geomeans['simdjson']:+.1f}%)."]
+    return "\n".join(lines) + "\n"
+
+
 def main():
     options = argparse.ArgumentParser()
     options.add_argument("--build", type=Path, required=True)
     options.add_argument("--results", type=Path, required=True)
     options.add_argument("--leg", required=True)
     options.add_argument("--kernel", required=True)
+    options.add_argument("--config", required=True)
+    options.add_argument("--compare", type=Path)
     options.add_argument("--rounds", type=int, default=10)
     options.add_argument("--iterations", type=int, default=200)
     args = options.parse_args()
+    normal = json.loads((args.compare / "rounds.json").read_text(encoding="utf-8")) if args.compare else None
 
     name = "parse.exe" if sys.platform == "win32" else "parse"
     parse = [str((args.build / "benchmark" / "dom" / name).resolve()), "-s", "stage1"]
@@ -59,7 +83,10 @@ def main():
         mode = MODE.search(details)
         if not mode:
             sys.exit("parse printed no Jsonifier section without UTF-8 validation: check the CMake configuration")
-        rows.append({"file": file.name, "bytes": file.stat().st_size, "minified": mode.group(1) == "minified", "simdjson": [], "jsonifier": []})
+        rows.append({"file": file.name, "bytes": file.stat().st_size, "minified": mode.group(1) == "minified", "blocks": int(mode.group(2)), "simdjson": [], "jsonifier": []})
+
+    if normal and normal[0]["blocks"] == rows[0]["blocks"]:
+        sys.exit("both runs use the same blocks per step: the changed configuration was not compiled")
 
     for number in range(args.rounds):
         for file, row in zip(files, rows):
@@ -80,8 +107,10 @@ def main():
         lines.append(f"| {row['file']} | {'minified' if row['minified'] else 'regular'} | {before:.2f} | {after:.2f} "
                      f"| {(after / before - 1) * 100:+.1f}% | {row['t']:+.1f} | {row['verdict']} |")
     geomean = (math.exp(statistics.mean(logs)) - 1) * 100
-    summary = "\n".join([f"## Stage 1 on {args.leg}: {counts['Win']} wins, {counts['Tie']} ties, {counts['Loss']} losses, geomean {geomean:+.1f}%", "",
+    summary = "\n".join([f"## Stage 1 on {args.leg}, {args.config} config ({rows[0]['blocks']} blocks per step): {counts['Win']} wins, {counts['Tie']} ties, {counts['Loss']} losses, geomean {geomean:+.1f}%", "",
                          f"Median of {args.rounds} rounds, best of {args.iterations} iterations each, UTF-8 validation off on both sides.", ""] + lines) + "\n"
+    if normal:
+        summary += compare(normal, rows, args.config)
     print(summary)
     (args.results / "summary.md").write_text(summary, encoding="utf-8")
     (args.results / "rounds.json").write_text(json.dumps(rows, indent=1), encoding="utf-8")

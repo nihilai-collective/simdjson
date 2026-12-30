@@ -600,8 +600,9 @@ struct benchmarker {
       print_aggregate("|    ", stage1.best);
 #ifdef SIMDJSON_COMPETITION_JSONIFIER
       if (stage1_only) {
-        printf("|- Stage 1 (Jsonifier, %s, no UTF-8 validation; simdjson %s)\n",
+        printf("|- Stage 1 (Jsonifier, %s, %zu blocks per step, no UTF-8 validation; simdjson %s)\n",
           minified ? "minified" : "not minified",
+          jsonifier_stage1::blocks_per_step(),
           SIMDJSON_UTF8VALIDATION ? "validates UTF-8" : "does not either");
         print_aggregate("|    ", jsonifier_stage1_events.best);
       }

@@ -14,6 +14,9 @@ public:
   jsonifier_stage1(const jsonifier_stage1 &) = delete;
   jsonifier_stage1 &operator=(const jsonifier_stage1 &) = delete;
 
+  // Number of 64-byte blocks that Jsonifier was compiled to scan per step.
+  static size_t blocks_per_step();
+
   // Returns the structural indexes, followed by the length of the document.
   const uint32_t *index(const char *json, size_t length, bool minified);
 

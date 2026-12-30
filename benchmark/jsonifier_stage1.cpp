@@ -12,6 +12,8 @@ jsonifier_stage1::jsonifier_stage1() : impl(std::make_unique<implementation>()) 
 
 jsonifier_stage1::~jsonifier_stage1() = default;
 
+size_t jsonifier_stage1::blocks_per_step() { return jsonifier::internal::simdBlocksPerStep; }
+
 const uint32_t *jsonifier_stage1::index(const char *json, size_t length, bool minified) {
   const std::string_view document(json, length);
   if (minified) {
