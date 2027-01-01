@@ -20,14 +20,16 @@ if ! grep -qE "(^|[^0-9.])${EXPECTED//./\\.}([^0-9]|$)" "$RESULTS/compiler.txt";
   exit 1
 fi
 
-for TREE in baseline candidate; do
+for TREE in baseline candidate jsonifier; do
+  SOURCE=$ROOT/trees/$TREE
+  [ "$TREE" = jsonifier ] && SOURCE=
   cmake -S .github/minify -B "build-$VERSION-$TREE" -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_CXX_COMPILER="$CXX_BIN" \
     -DCMAKE_C_COMPILER="$C_BIN" \
     -DBUILD_SHARED_LIBS=OFF \
-    -DSIMDJSON_SOURCE_DIR="$ROOT/trees/$TREE"
+    -DSIMDJSON_SOURCE_DIR="$SOURCE"
   cmake --build "build-$VERSION-$TREE" --target minify_ab
 done
-$PYTHON -B .github/minify/run_minify.py --baseline "build-$VERSION-baseline" --candidate "build-$VERSION-candidate" \
+$PYTHON -B .github/minify/run_minify.py --baseline "build-$VERSION-baseline" --candidate "build-$VERSION-candidate" --jsonifier "build-$VERSION-jsonifier" \
   --data data/jsonexamples --results "$RESULTS" --leg "$LEG-$VERSION" --kernel "$KERNEL" --rounds "$ROUNDS"
