@@ -58,12 +58,13 @@ template<bool GATE_QUOTES>
 simdjson_inline uint64_t json_minifier::whitespace(const simd::simd8x64<uint8_t>& in) noexcept {
   const uint64_t escaped = escape_scanner.next(in.eq('\\')).escaped;
   const uint64_t quote = in_general_register(in.eq('"')) & ~escaped;
-  uint64_t outside_string = prev_outside_string;
-  if (!GATE_QUOTES || quote) {
-    outside_string ^= prefix_xor(quote);
-    prev_outside_string = uint64_t(static_cast<int64_t>(outside_string) >> 63);
+  const uint64_t whitespace = in_general_register(json_character_block::classify(in).whitespace());
+  SIMDJSON_IF_CONSTEXPR (GATE_QUOTES) {
+    if (!quote) { return whitespace & prev_outside_string; }
   }
-  return in_general_register(json_character_block::classify(in).whitespace()) & outside_string;
+  const uint64_t outside_string = prefix_xor(quote) ^ prev_outside_string;
+  prev_outside_string = uint64_t(static_cast<int64_t>(outside_string) >> 63);
+  return whitespace & outside_string;
 }
 
 simdjson_inline void json_minifier::write(const simd::simd8x64<uint8_t>& in, uint64_t whitespace) noexcept {
