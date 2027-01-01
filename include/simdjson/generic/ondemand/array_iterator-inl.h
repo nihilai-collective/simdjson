@@ -95,7 +95,15 @@ simdjson_inline array_iterator &array_iterator::operator++() noexcept {
   // PERF NOTE this is a safety rail ... users should exit loops as soon as they receive an error, so we'll never get here.
   // However, it does not seem to make a perf difference, so we add it out of an abundance of caution.
   if (( error = iter.error() )) { return *this; }
-  if (( error = iter.skip_child(element_start) )) { return *this; }
+  // An element that was read needs no skipping: test for it first, so that it does not pay for the
+  // tests on unread elements.
+  if (iter.json_iter().depth() > iter.depth()) {
+    if (iter.skip_scalar_element(element_start)) {
+      element_start += 2;
+      return *this;
+    }
+    if (( error = iter.json_iter().skip_element(element_start, iter.depth()) )) { return *this; }
+  }
   if (( error = iter.has_next_element().error() )) { return *this; }
   element_start = iter.json_iter().position();
   return *this;

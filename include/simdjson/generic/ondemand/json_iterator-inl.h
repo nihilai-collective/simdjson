@@ -137,6 +137,21 @@ simdjson_inline int8_t skip_depth_delta(uint8_t c) {
   return table[c];
 }
 
+// For each structural character when skipping: 1 for [ and {, 255 for ] and }, 0 otherwise.
+simdjson_inline uint32_t skip_depth_sum(uint8_t c) {
+  static constexpr uint32_t table[256] = {
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,255,0,0,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,255,0,0,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+  };
+  return table[c];
+}
+
 // Class of the first token of a value: 0 for a scalar, 1 for an array or an object, 2 for a
 // token that cannot start a value.
 simdjson_inline uint8_t value_start_class(uint8_t c) {
@@ -182,6 +197,45 @@ simdjson_never_inline bool json_iterator::string_is_key(const uint8_t *json, tok
   return true;
 }
 
+simdjson_never_inline json_iterator::skip_result json_iterator::skip_tokens(const uint8_t *json, token_position pos, token_position end, depth_t parent_depth, depth_t depth) noexcept {
+  // Look up the depth change of each token in a table instead of branching on it: the next byte
+  // is hard to predict, so a switch mispredicts often.
+  // Most containers are short: take the first tokens one at a time.
+  const token_position short_end = end - pos >= 16 ? pos + 16 : end;
+  while (pos < short_end) {
+    depth += skip_depth_delta(json[*pos++]);
+    if (depth <= parent_depth) { return {pos, depth}; }
+  }
+  while (pos < end) {
+    // Read as unsigned bytes, the depth changes are 0, 1 and 255 = 256 - 1. The sum over four
+    // tokens is thus 256 times the number of closing brackets, plus the net depth change. If
+    // these closing brackets alone cannot reach the parent, no prefix of the four tokens can.
+    // The number of loads limits this loop, so each load takes two token positions. The order of
+    // the two halves, which depends on the endianness, does not change the sum.
+    while (end - pos >= 4) {
+      uint64_t two;
+      uint32_t sum = 0;
+      std::memcpy(&two, pos + 0, sizeof(two));
+      sum += skip_depth_sum(json[uint32_t(two)]);
+      sum += skip_depth_sum(json[uint32_t(two >> 32)]);
+      std::memcpy(&two, pos + 2, sizeof(two));
+      sum += skip_depth_sum(json[uint32_t(two)]);
+      sum += skip_depth_sum(json[uint32_t(two >> 32)]);
+      if (depth - depth_t((sum + 4) >> 8) <= parent_depth) { break; }
+      // The net depth change is the low byte of the sum, as a signed number.
+      depth += int8_t(uint8_t(sum));
+      pos += 4;
+    }
+    // The end may be in the next four tokens: check them one at a time.
+    const token_position stop = end - pos >= 4 ? pos + 4 : end;
+    while (pos < stop) {
+      depth += skip_depth_delta(json[*pos++]);
+      if (depth <= parent_depth) { return {pos, depth}; }
+    }
+  }
+  return {pos, depth};
+}
+
 // GCC 7 warns when the first line of this function is inlined away into oblivion due to the caller
 // relating depth and parent_depth, which is a desired effect. The warning does not show up if the
 // skip_child() function is not marked inline).
@@ -190,25 +244,16 @@ SIMDJSON_DISABLE_STRICT_OVERFLOW_WARNING
 simdjson_warn_unused simdjson_inline error_code json_iterator::skip_rest(depth_t parent_depth) noexcept {
   // Now that we've considered the first value, we only increment/decrement for arrays/objects.
   //
-  // Without logging, look up the depth change of each token in a table instead of branching
-  // on it: the next byte is hard to predict, so a switch mispredicts often. The loop also keeps
-  // the position and depth in locals, because the byte loads are char loads that may alias
-  // token._position and _depth, which would force a store of both on every token.
+  // Without logging, a function that is not inlined does the work: several callers are inlined
+  // for each field lookup, and copies of the loop would bloat them. It takes the position and the
+  // depth as locals because its byte loads are char loads that may alias token._position and
+  // _depth, which would force a store of both on every token. It returns them by value so that
+  // they can come back in registers.
   if (!logger::LOG_ENABLED) {
-    token_position pos = token.position();
-    const token_position end = end_position();
-    const uint8_t *const json = token.buf;
-    depth_t depth = _depth;
-    while (pos < end) {
-      depth += skip_depth_delta(json[*pos++]);
-      if (depth <= parent_depth) {
-        token.set_position(pos);
-        _depth = depth;
-        return SUCCESS;
-      }
-    }
-    token.set_position(pos);
-    _depth = depth;
+    const skip_result result = skip_tokens(token.buf, token.position(), end_position(), parent_depth, _depth);
+    token.set_position(result.position);
+    _depth = result.depth;
+    if (simdjson_likely(result.depth <= parent_depth)) { return SUCCESS; }
     return report_error(INCOMPLETE_ARRAY_OR_OBJECT, "not enough close braces");
   }
 
@@ -310,6 +355,19 @@ simdjson_warn_unused simdjson_inline error_code json_iterator::skip_value(depth_
   if (value_class == 2) { return out_of_place_error(); }
   logger::log_start_value(*this, "skip");
   return skip_rest(parent_depth);
+}
+
+// Inlining this into loops over arrays saves instructions with GCC and Clang, but it makes these
+// loops slower with Visual Studio.
+simdjson_warn_unused
+#if SIMDJSON_REGULAR_VISUAL_STUDIO
+simdjson_never_inline
+#else
+simdjson_inline
+#endif
+error_code json_iterator::skip_element(token_position child_start, depth_t parent_depth) noexcept {
+  if (position() == child_start) { return skip_value(parent_depth); }
+  return skip_partial(parent_depth);
 }
 
 simdjson_warn_unused simdjson_inline error_code json_iterator::skip_partial(depth_t parent_depth) noexcept {

@@ -993,6 +993,20 @@ simdjson_warn_unused simdjson_inline error_code value_iterator::skip_child(token
   return _json_iter->skip_partial(depth());
 }
 
+simdjson_warn_unused simdjson_inline bool value_iterator::skip_scalar_element(token_position child_start) noexcept {
+  if (logger::LOG_ENABLED || _json_iter->position() != child_start) { return false; }
+  // The depth only increases after a token is consumed, so it is still the depth of the element.
+  SIMDJSON_ASSUME(_json_iter->depth() == depth() + 1);
+  // One branch for both tests: the next token is needed in the common case anyway.
+  const uint8_t not_scalar = value_start_class(*_json_iter->peek(child_start));
+  const uint8_t not_comma = uint8_t(*_json_iter->peek(child_start + 1) ^ ',');
+  if ((not_scalar | not_comma) != 0) { return false; }
+  // Same result as skip_child() and then has_next_element(), which would write the position twice,
+  // and the depth twice only to restore it.
+  _json_iter->token.set_position(child_start + 2);
+  return true;
+}
+
 simdjson_warn_unused simdjson_inline error_code value_iterator::skip_field_child() noexcept {
   if (_json_iter->depth() <= depth()) { return SUCCESS; }
   if (_json_iter->depth() == depth() + 1 && *_json_iter->peek(-1) == ':') { return _json_iter->skip_value(depth()); }
