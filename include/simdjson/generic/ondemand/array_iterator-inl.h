@@ -97,7 +97,7 @@ simdjson_inline array_iterator &array_iterator::operator++() noexcept {
   if (( error = iter.error() )) { return *this; }
   // An element that was read needs no skipping: test for it first, so that it does not pay for the
   // tests on unread elements.
-  if (simdjson_unlikely(iter.json_iter().depth() > iter.depth())) {
+  if (iter.json_iter().depth() > iter.depth()) {
     if (iter.skip_scalar_element(element_start)) {
       element_start += 2;
       return *this;
