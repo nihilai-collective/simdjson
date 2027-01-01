@@ -125,48 +125,26 @@ namespace simd {
     // sensible, but the AVX ISA makes this kind of approach difficult.
     template<typename L>
     simdjson_inline void compress(uint32_t mask, L * output) const {
-      using internal::thintable_epi8;
-      using internal::BitsSetTable256mul2;
-      using internal::pshufb_combine_table;
-      // this particular implementation was inspired by work done by @animetosho
-      // we do it in four steps, first 8 bytes and then second 8 bytes...
-      uint8_t mask1 = uint8_t(mask); // least significant 8 bits
-      uint8_t mask2 = uint8_t(mask >> 8); // second least significant 8 bits
-      uint8_t mask3 = uint8_t(mask >> 16); // ...
-      uint8_t mask4 = uint8_t(mask >> 24); // ...
-      // next line just loads the 64-bit values thintable_epi8[mask1] and
-      // thintable_epi8[mask2] into a 128-bit register, using only
-      // two instructions on most compilers.
-      __m256i shufmask =  _mm256_set_epi64x(thintable_epi8[mask4], thintable_epi8[mask3],
-        thintable_epi8[mask2], thintable_epi8[mask1]);
-      // we increment by 0x08 the second half of the mask and so forth
-      shufmask =
-      _mm256_add_epi8(shufmask, _mm256_set_epi32(0x18181818, 0x18181818,
-         0x10101010, 0x10101010, 0x08080808, 0x08080808, 0, 0));
-      // this is the version "nearly pruned"
-      __m256i pruned = _mm256_shuffle_epi8(*this, shufmask);
-      // we still need to put the  pieces back together.
-      // we compute the popcount of the first words:
-      int pop1 = BitsSetTable256mul2[mask1];
-      int pop3 = BitsSetTable256mul2[mask3];
-
-      // then load the corresponding mask
-      // could be done with _mm256_loadu2_m128i but many standard libraries omit this intrinsic.
-      __m256i v256 = _mm256_castsi128_si256(
-        _mm_loadu_si128(reinterpret_cast<const __m128i *>(pshufb_combine_table + pop1 * 8)));
-      __m256i compactmask = _mm256_insertf128_si256(v256,
-         _mm_loadu_si128(reinterpret_cast<const __m128i *>(pshufb_combine_table + pop3 * 8)), 1);
-      __m256i almostthere =  _mm256_shuffle_epi8(pruned, compactmask);
-      // We just need to write out the result.
-      // This is the tricky bit that is hard to do
-      // if we want to return a SIMD register, since there
-      // is no single-instruction approach to recombine
-      // the two 128-bit lanes with an offset.
-      __m128i v128;
-      v128 = _mm256_castsi256_si128(almostthere);
-      _mm_storeu_si128( reinterpret_cast<__m128i *>(output), v128);
-      v128 = _mm256_extractf128_si256(almostthere, 1);
-      _mm_storeu_si128( reinterpret_cast<__m128i *>(output + 16 - count_ones(mask & 0xFFFF)), v128);
+      const internal::compress_tables &tables = internal::compress_epi8;
+      const uint32_t keep = ~mask;
+      const uint32_t keep_1 = keep & 0xFF;
+      const uint32_t keep_2 = (keep >> 8) & 0xFF;
+      const uint32_t keep_3 = (keep >> 16) & 0xFF;
+      const uint32_t keep_4 = keep >> 24;
+      const __m128i shuffle_lo = _mm_castpd_si128(_mm_loadh_pd(
+        _mm_castsi128_pd(_mm_loadl_epi64(reinterpret_cast<const __m128i *>(tables.low + keep_1))),
+        reinterpret_cast<const double *>(tables.high + keep_2)));
+      const __m128i shuffle_hi = _mm_castpd_si128(_mm_loadh_pd(
+        _mm_castsi128_pd(_mm_loadl_epi64(reinterpret_cast<const __m128i *>(tables.low + keep_3))),
+        reinterpret_cast<const double *>(tables.high + keep_4)));
+      const __m256i shuffle = _mm256_inserti128_si256(_mm256_castsi128_si256(shuffle_lo), shuffle_hi, 1);
+      const __m128i merge_lo = _mm_loadu_si128(reinterpret_cast<const __m128i *>(tables.merge[keep_1]));
+      const __m128i merge_hi = _mm_loadu_si128(reinterpret_cast<const __m128i *>(tables.merge[keep_3]));
+      const __m256i merge = _mm256_inserti128_si256(_mm256_castsi128_si256(merge_lo), merge_hi, 1);
+      // Compress each group of 8 bytes, then join the two groups of each lane.
+      const __m256i packed = _mm256_shuffle_epi8(_mm256_shuffle_epi8(*this, shuffle), merge);
+      _mm_storeu_si128(reinterpret_cast<__m128i *>(output), _mm256_castsi256_si128(packed));
+      _mm_storeu_si128(reinterpret_cast<__m128i *>(output + count_ones(keep & 0xFFFF)), _mm256_extracti128_si256(packed, 1));
     }
 
     template<typename L>
