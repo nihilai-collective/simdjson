@@ -24,6 +24,10 @@ on:
         description: 'Alternating rounds per tree'
         required: false
         default: '10'
+      harness:
+        description: 'minify_ab for our own harness, simdjson for the minify benchmarks in bench_parse_call'
+        required: false
+        default: 'minify_ab'
   push:
     branches:
       - minify-opt
@@ -49,6 +53,7 @@ jobs:
           SHA: ${{ inputs.sha || github.sha }}
           BASELINE: ${{ inputs.baseline }}
           ROUNDS: ${{ inputs.rounds || '10' }}
+          HARNESS: ${{ inputs.harness || 'minify_ab' }}
         run: >-
           gh workflow run minify-benchmark-intel.yml
           --repo "$GITHUB_REPOSITORY"
@@ -58,6 +63,7 @@ jobs:
           -f sha="$SHA"
           -f baseline="$BASELINE"
           -f rounds="$ROUNDS"
+          -f harness="$HARNESS"
 
   build:
     if: inputs.leg != ''
@@ -154,12 +160,13 @@ jobs:
             *) lscpu ;;
           esac | tee results/cpu.txt
 
-      - name: Compare all three minifiers with Clang 22, 23 and 24 (Linux)
+      - name: Compare the minifiers with Clang 22, 23 and 24 (Linux)
         if: endsWith(inputs.leg, 'clang')
         shell: bash
         env:
           LEG: ${{ inputs.leg }}
           ROUNDS: ${{ inputs.rounds }}
+          HARNESS: ${{ inputs.harness }}
         run: |
           FAILED=
           for VERSION in 22 23 24; do
@@ -168,28 +175,30 @@ jobs:
           done
           [ -z "$FAILED" ] || { echo "failed versions:$FAILED" >&2; exit 1; }
 
-      - name: Compare all three minifiers with GCC 14.4, 15.3 and 16.2 (Linux)
+      - name: Compare the minifiers with GCC 14.4, 15.3 and 16.2 (Linux)
         if: endsWith(inputs.leg, 'gcc')
         shell: bash
         env:
           LEG: ${{ inputs.leg }}
           ROUNDS: ${{ inputs.rounds }}
+          HARNESS: ${{ inputs.harness }}
         run: |
           FAILED=
           for VERSION in 14.4 15.3 16.2; do
             docker run --rm -v "$PWD:/work" -v "$GITHUB_STEP_SUMMARY:/summary.md" -w /work \
-              -e GITHUB_STEP_SUMMARY=/summary.md -e ROUNDS -e CXX_BIN=/usr/local/bin/g++ -e C_BIN=/usr/local/bin/gcc "gcc:$VERSION" \
+              -e GITHUB_STEP_SUMMARY=/summary.md -e ROUNDS -e HARNESS -e CXX_BIN=/usr/local/bin/g++ -e C_BIN=/usr/local/bin/gcc "gcc:$VERSION" \
               bash -c 'apt-get -qq update && apt-get -qq -y --no-install-recommends install cmake ninja-build git python3 && git config --global --add safe.directory /work && exec bash .github/minify/run_version.sh "$@"' \
               run "$LEG" "$VERSION" icelake || FAILED="$FAILED $VERSION"
           done
           [ -z "$FAILED" ] || { echo "failed versions:$FAILED" >&2; exit 1; }
 
-      - name: Compare all three minifiers with MSVC 14.44, 14.50 and 14.52 (Windows)
+      - name: Compare the minifiers with MSVC 14.44, 14.50 and 14.52 (Windows)
         if: endsWith(inputs.leg, 'msvc')
         shell: pwsh
         env:
           LEG: ${{ inputs.leg }}
           ROUNDS: ${{ inputs.rounds }}
+          HARNESS: ${{ inputs.harness }}
           CXX_BIN: cl
           C_BIN: cl
         run: |
@@ -225,6 +234,7 @@ jobs:
           SHA: ${{ inputs.sha }}
           BASELINE: ${{ inputs.baseline }}
           ROUNDS: ${{ inputs.rounds }}
+          HARNESS: ${{ inputs.harness }}
         run: >-
           gh workflow run minify-benchmark-intel.yml
           --repo "$GITHUB_REPOSITORY"
@@ -234,3 +244,4 @@ jobs:
           -f sha="$SHA"
           -f baseline="$BASELINE"
           -f rounds="$ROUNDS"
+          -f harness="$HARNESS"
