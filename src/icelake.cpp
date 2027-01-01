@@ -255,7 +255,7 @@ namespace simdjson {
 namespace icelake {
 
 simdjson_warn_unused error_code implementation::minify(const uint8_t *buf, size_t len, uint8_t *dst, size_t &dst_len) const noexcept {
-  return icelake::stage1::json_minifier::minify<128>(buf, len, dst, dst_len);
+  return icelake::stage1::json_minifier::minify<256>(buf, len, dst, dst_len);
 }
 
 simdjson_warn_unused error_code implementation::strip_comments(const uint8_t *src, uint8_t *dst, size_t len) const noexcept {

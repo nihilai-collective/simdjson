@@ -1,0 +1,236 @@
+name: Minify Benchmark (Intel Xeon)
+run-name: ${{ inputs.leg && format('{0} attempt {1}, {2}', inputs.leg, inputs.attempt, inputs.sha) || github.event.head_commit.message || github.workflow }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      leg:
+        description: 'Single leg to run: intel6975-clang, intel6975-gcc or intel8573-msvc (leave empty for all)'
+        required: false
+        default: ''
+      attempt:
+        description: 'Attempt number of this leg'
+        required: false
+        default: '1'
+      sha:
+        description: 'Commit to benchmark (leave empty for the tip of the branch)'
+        required: false
+        default: ''
+      baseline:
+        description: 'Commit or branch to compare against (leave empty for the merge base with master)'
+        required: false
+        default: ''
+      rounds:
+        description: 'Alternating rounds per tree'
+        required: false
+        default: '10'
+  push:
+    branches:
+      - minify-opt
+
+permissions:
+  contents: read
+
+jobs:
+  Dispatch-Legs:
+    runs-on: ubuntu-latest
+    if: inputs.leg == ''
+    permissions:
+      actions: write
+      contents: read
+    strategy:
+      matrix:
+        leg: [intel6975-clang, intel6975-gcc, intel8573-msvc]
+
+    steps:
+      - name: Dispatch ${{ matrix.leg }} as its own run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ inputs.sha || github.sha }}
+          BASELINE: ${{ inputs.baseline }}
+          ROUNDS: ${{ inputs.rounds || '10' }}
+        run: >-
+          gh workflow run minify-benchmark-intel.yml
+          --repo "$GITHUB_REPOSITORY"
+          --ref "$GITHUB_REF_NAME"
+          -f leg=${{ matrix.leg }}
+          -f attempt=1
+          -f sha="$SHA"
+          -f baseline="$BASELINE"
+          -f rounds="$ROUNDS"
+
+  build:
+    if: inputs.leg != ''
+    runs-on: ${{ endsWith(inputs.leg, 'msvc') && 'windows-latest' || 'ubuntu-latest' }}
+    name: Benchmark on ${{ inputs.leg }}
+    timeout-minutes: 120
+    outputs:
+      rejected: ${{ steps.cpu.outputs.rejected }}
+
+    steps:
+      - name: Reject runners without the wanted CPU
+        id: cpu
+        shell: bash
+        env:
+          ATTEMPT: ${{ inputs.attempt }}
+          LEG: ${{ inputs.leg }}
+        run: |
+          case "$LEG" in
+            intel6975-*) EXPECTED='Xeon 6975P-C' ;;
+            intel8573-*) EXPECTED='Xeon Platinum 8573C' ;;
+            *) echo "unknown leg $LEG" >&2; echo "rejected=false" >> "$GITHUB_OUTPUT"; exit 1 ;;
+          esac
+          case "$RUNNER_OS" in
+            Windows) CPU=$(powershell -NoProfile -Command "(Get-CimInstance Win32_Processor | Select-Object -First 1).Name") ;;
+            *) CPU=$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2-) ;;
+          esac
+          CPU=$(echo "$CPU" | tr -d '\r' | sed 's/([Rr])//g;s/^ *//;s/ *$//')
+          echo "CPU: $CPU"
+          shopt -s nocasematch
+          if [[ "$CPU" != *"$EXPECTED"* ]]; then
+            echo "rejected=true" >> "$GITHUB_OUTPUT"
+            echo "Landed on $CPU instead of $EXPECTED on attempt $ATTEMPT, aborting so this leg reruns on a different runner." >&2
+            exit 1
+          fi
+          echo "rejected=false" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.sha }}
+          fetch-depth: 0
+
+      - name: Export both trees and fetch the test documents
+        shell: bash
+        env:
+          BASELINE: ${{ inputs.baseline }}
+        run: |
+          set -euo pipefail
+          CANDIDATE_SHA=$(git rev-parse HEAD)
+          if [ -n "$BASELINE" ]; then
+            BASELINE_SHA=$(git rev-parse --verify --quiet "origin/$BASELINE^{commit}" || git rev-parse --verify "$BASELINE^{commit}")
+          else
+            BASELINE_SHA=$(git merge-base origin/master "$CANDIDATE_SHA")
+          fi
+          mkdir -p results trees/baseline trees/candidate data
+          printf 'baseline %s\ncandidate %s\n' "$BASELINE_SHA" "$CANDIDATE_SHA" | tee results/commits.txt
+          { echo '```'; cat results/commits.txt; echo '```'; echo; } >> "$GITHUB_STEP_SUMMARY"
+          git archive "$BASELINE_SHA" | tar -x -C trees/baseline
+          git archive "$CANDIDATE_SHA" | tar -x -C trees/candidate
+          DATA=$(grep -oE 'https://github.com/simdjson/simdjson-data/archive/[0-9a-f]+' dependencies/CMakeLists.txt)
+          curl -fsSL --retry 3 "$DATA.tar.gz" | tar -xz -C data --strip-components=1 --wildcards '*/jsonexamples/*.json'
+
+      - name: Setup Clang 22, 23 and 24 (Linux)
+        if: endsWith(inputs.leg, 'clang')
+        shell: bash
+        run: |
+          set -euo pipefail
+          CODENAME=$(lsb_release -cs)
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/llvm.asc >/dev/null
+          for SUITE in "llvm-toolchain-$CODENAME" "llvm-toolchain-$CODENAME-22" "llvm-toolchain-$CODENAME-23" "llvm-toolchain-$CODENAME-24"; do
+            if curl -fsI "https://apt.llvm.org/$CODENAME/dists/$SUITE/Release" >/dev/null; then
+              echo "deb https://apt.llvm.org/$CODENAME/ $SUITE main" | sudo tee -a /etc/apt/sources.list.d/llvm-snapshot.list
+            fi
+          done
+          sudo apt-get update
+          sudo apt-get install -y clang-22 clang-23 clang-24 ninja-build
+
+      - name: Install the MSVC 14.50 toolset (Windows)
+        if: endsWith(inputs.leg, 'msvc')
+        shell: pwsh
+        run: |
+          $installer = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer"
+          $path = & "$installer\vswhere.exe" -latest -property installationPath
+          $process = Start-Process "$installer\setup.exe" -Wait -PassThru -ArgumentList "modify --installPath `"$path`" --add Microsoft.VisualStudio.Component.VC.14.50.18.0.x86.x64 --quiet --norestart --nocache"
+          Write-Output "installer exit code $($process.ExitCode)"
+          Get-ChildItem "$path\VC\Tools\MSVC" -Name
+          "VCVARS=$path\VC\Auxiliary\Build\vcvarsall.bat" >> $env:GITHUB_ENV
+
+      - name: Record the CPU
+        shell: bash
+        run: |
+          mkdir -p results
+          case "$RUNNER_OS" in
+            Windows) powershell -NoProfile -Command "Get-CimInstance Win32_Processor | Format-List Name,NumberOfCores,NumberOfLogicalProcessors" ;;
+            *) lscpu ;;
+          esac | tee results/cpu.txt
+
+      - name: Compare both trees with Clang 22, 23 and 24 (Linux)
+        if: endsWith(inputs.leg, 'clang')
+        shell: bash
+        env:
+          LEG: ${{ inputs.leg }}
+          ROUNDS: ${{ inputs.rounds }}
+        run: |
+          FAILED=
+          for VERSION in 22 23 24; do
+            CXX_BIN=/usr/bin/clang++-$VERSION C_BIN=/usr/bin/clang-$VERSION \
+              bash .github/minify/run_version.sh "$LEG" "$VERSION" icelake || FAILED="$FAILED $VERSION"
+          done
+          [ -z "$FAILED" ] || { echo "failed versions:$FAILED" >&2; exit 1; }
+
+      - name: Compare both trees with GCC 14.4, 15.3 and 16.2 (Linux)
+        if: endsWith(inputs.leg, 'gcc')
+        shell: bash
+        env:
+          LEG: ${{ inputs.leg }}
+          ROUNDS: ${{ inputs.rounds }}
+        run: |
+          FAILED=
+          for VERSION in 14.4 15.3 16.2; do
+            docker run --rm -v "$PWD:/work" -v "$GITHUB_STEP_SUMMARY:/summary.md" -w /work \
+              -e GITHUB_STEP_SUMMARY=/summary.md -e ROUNDS -e CXX_BIN=/usr/local/bin/g++ -e C_BIN=/usr/local/bin/gcc "gcc:$VERSION" \
+              bash -c 'apt-get -qq update && apt-get -qq -y --no-install-recommends install cmake ninja-build git python3 && git config --global --add safe.directory /work && exec bash .github/minify/run_version.sh "$@"' \
+              run "$LEG" "$VERSION" icelake || FAILED="$FAILED $VERSION"
+          done
+          [ -z "$FAILED" ] || { echo "failed versions:$FAILED" >&2; exit 1; }
+
+      - name: Compare both trees with MSVC 14.44, 14.50 and 14.52 (Windows)
+        if: endsWith(inputs.leg, 'msvc')
+        shell: pwsh
+        env:
+          LEG: ${{ inputs.leg }}
+          ROUNDS: ${{ inputs.rounds }}
+          CXX_BIN: cl
+          C_BIN: cl
+        run: |
+          $failed = @()
+          foreach ($version in "14.44", "14.50", "14.52") {
+            cmd /s /c "`"$env:VCVARS`" x64 -vcvars_ver=$version && `"$env:ProgramFiles\Git\bin\bash.exe`" .github/minify/run_version.sh $env:LEG $version icelake"
+            if ($LASTEXITCODE -ne 0) { $failed += $version }
+          }
+          if ($failed) { Write-Error "failed versions: $failed"; exit 1 }
+          exit 0
+
+      - name: Upload results
+        if: always() && steps.cpu.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: minify-${{ inputs.leg }}
+          path: results/
+
+  Relaunch-Leg:
+    runs-on: ubuntu-latest
+    needs: build
+    if: always() && inputs.leg != '' && needs.build.outputs.rejected == 'true' && fromJSON(inputs.attempt) < 100
+    permissions:
+      actions: write
+      contents: read
+
+    steps:
+      - name: Dispatch ${{ inputs.leg }} again on a fresh runner
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LEG: ${{ inputs.leg }}
+          ATTEMPT: ${{ inputs.attempt }}
+          SHA: ${{ inputs.sha }}
+          BASELINE: ${{ inputs.baseline }}
+          ROUNDS: ${{ inputs.rounds }}
+        run: >-
+          gh workflow run minify-benchmark-intel.yml
+          --repo "$GITHUB_REPOSITORY"
+          --ref "$GITHUB_REF_NAME"
+          -f leg="$LEG"
+          -f attempt=$(( ATTEMPT + 1 ))
+          -f sha="$SHA"
+          -f baseline="$BASELINE"
+          -f rounds="$ROUNDS"
